@@ -48,6 +48,16 @@ class QueryPlan
     private $groupImplementorFields;
 
     /**
+     * Analyzed selection set of each spread fragment by fragment name, see analyzeSelectionSet().
+     *
+     * @var array<string, mixed[]>
+     */
+    private $analyzedFragments = [];
+
+    /** @var LookAheadCounter */
+    private $counter;
+
+    /**
      * @param FieldNode[]              $fieldNodes
      * @param mixed[]                  $variableValues
      * @param FragmentDefinitionNode[] $fragments
@@ -59,6 +69,7 @@ class QueryPlan
         $this->variableValues         = $variableValues;
         $this->fragments              = $fragments;
         $this->groupImplementorFields = in_array('group-implementor-fields', $options, true);
+        $this->counter                = new LookAheadCounter();
         $this->analyzeQueryPlan($parentType, $fieldNodes);
     }
 
@@ -160,13 +171,14 @@ class QueryPlan
      *
      * @return mixed[]
      *
-     * @throws Error
+     * @throws Error when the look-ahead visits more than ResolveInfo::MAX_LOOK_AHEAD_FIELDS fields, fragments and merged keys
      */
     private function analyzeSelectionSet(SelectionSetNode $selectionSet, Type $parentType, array &$implementors) : array
     {
         $fields       = [];
         $implementors = [];
         foreach ($selectionSet->selections as $selectionNode) {
+            $this->counter->countVisit();
             if ($selectionNode instanceof FieldNode) {
                 $fieldName = $selectionNode->name->value;
 
@@ -196,8 +208,15 @@ class QueryPlan
                 if (isset($this->fragments[$spreadName])) {
                     $fragment  = $this->fragments[$spreadName];
                     $type      = $this->schema->getType($fragment->typeCondition->name->value);
-                    $subfields = $this->analyzeSubFields($type, $fragment->selectionSet);
-                    $fields    = $this->mergeFields($parentType, $type, $fields, $subfields, $implementors);
+                    $subfields = $this->analyzedFragments[$spreadName] ?? null;
+                    if ($subfields === null) {
+                        $subfields                            = $this->analyzeSubFields($type, $fragment->selectionSet);
+                        $this->analyzedFragments[$spreadName] = $subfields;
+                    } else {
+                        $this->counter->countSelection($subfields);
+                    }
+
+                    $fields = $this->mergeFields($parentType, $type, $fields, $subfields, $implementors);
                 }
             } elseif ($selectionNode instanceof InlineFragmentNode) {
                 $type      = $this->schema->getType($selectionNode->typeCondition->name->value);
@@ -280,6 +299,7 @@ class QueryPlan
         $merged = $array1;
 
         foreach ($array2 as $key => & $value) {
+            $this->counter->countVisit();
             if (is_numeric($key)) {
                 if (! in_array($value, $merged, true)) {
                     $merged[] = $value;
