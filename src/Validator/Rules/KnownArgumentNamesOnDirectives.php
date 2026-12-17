@@ -7,18 +7,16 @@ namespace GraphQL\Validator\Rules;
 use GraphQL\Error\Error;
 use GraphQL\Language\AST\DirectiveDefinitionNode;
 use GraphQL\Language\AST\DirectiveNode;
-use GraphQL\Language\AST\InputValueDefinitionNode;
 use GraphQL\Language\AST\NodeKind;
 use GraphQL\Language\Visitor;
 use GraphQL\Language\VisitorOperation;
 use GraphQL\Type\Definition\Directive;
-use GraphQL\Type\Definition\FieldArgument;
 use GraphQL\Utils\Utils;
 use GraphQL\Validator\ASTValidationContext;
 use GraphQL\Validator\SDLValidationContext;
 use GraphQL\Validator\ValidationContext;
+use function array_keys;
 use function array_map;
-use function in_array;
 use function sprintf;
 
 /**
@@ -54,17 +52,18 @@ class KnownArgumentNamesOnDirectives extends ValidationRule
 
     public function getASTVisitor(ASTValidationContext $context)
     {
+        /** @var array<string, array<string, true>> $directiveArgs */
         $directiveArgs     = [];
         $schema            = $context->getSchema();
         $definedDirectives = $schema !== null ? $schema->getDirectives() : Directive::getInternalDirectives();
 
         foreach ($definedDirectives as $directive) {
-            $directiveArgs[$directive->name] = array_map(
-                static function (FieldArgument $arg) : string {
-                    return $arg->name;
-                },
-                $directive->args
-            );
+            $argNames = [];
+            foreach ($directive->args as $arg) {
+                $argNames[$arg->name] = true;
+            }
+
+            $directiveArgs[$directive->name] = $argNames;
         }
 
         $suggestableDirectiveArgs = $directiveArgs;
@@ -74,21 +73,16 @@ class KnownArgumentNamesOnDirectives extends ValidationRule
                 continue;
             }
 
-            $name = $def->name->value;
-            if ($def->arguments !== null) {
-                $directiveArgs[$name] = Utils::map(
-                    $def->arguments ?? [],
-                    static function (InputValueDefinitionNode $arg) : string {
-                        return $arg->name->value;
-                    }
-                );
-            } else {
-                $directiveArgs[$name] = [];
+            $name     = $def->name->value;
+            $argNames = [];
+            foreach ($def->arguments ?? [] as $arg) {
+                $argNames[$arg->name->value] = true;
             }
 
+            $directiveArgs[$name] = $argNames;
             // Suggesting names an executable document defines would let a request choose the cost of suggestionList()
             $suggestableDirectiveArgs[$name] = $context instanceof SDLValidationContext
-                ? $directiveArgs[$name]
+                ? $argNames
                 : [];
         }
 
@@ -103,11 +97,13 @@ class KnownArgumentNamesOnDirectives extends ValidationRule
 
                 foreach ($directiveNode->arguments as $argNode) {
                     $argName = $argNode->name->value;
-                    if (in_array($argName, $knownArgs, true)) {
+                    if (isset($knownArgs[$argName])) {
                         continue;
                     }
 
-                    $suggestions = Utils::suggestionList($argName, $suggestableDirectiveArgs[$directiveName]);
+                    // Keys that look like integers are cast to int by PHP
+                    $suggestableArgNames = array_map('strval', array_keys($suggestableDirectiveArgs[$directiveName]));
+                    $suggestions         = Utils::suggestionList($argName, $suggestableArgNames);
                     $context->reportError(new Error(
                         self::unknownDirectiveArgMessage($argName, $directiveName, $suggestions),
                         [$argNode]

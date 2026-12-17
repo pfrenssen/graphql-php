@@ -425,4 +425,20 @@ class KnownDirectivesTest extends ValidatorTestCase
             ]
         );
     }
+
+    public function testWithRepeatedLocationsOfDirectiveDefinedInSDL() : void
+    {
+        $this->expectSDLErrors(
+            '
+            directive @test on FIELD_DEFINITION | FIELD_DEFINITION | OBJECT
+            type Query {
+              foo: String @test
+            }
+            extend type Query @test
+            extend type Query @test
+            ',
+            null,
+            []
+        );
+    }
 }
