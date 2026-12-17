@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GraphQL\Validator;
 
+use GraphQL\Error\Error;
 use GraphQL\Error\InvariantViolation;
 use GraphQL\Language\AST\DocumentNode;
 use GraphQL\Language\AST\FieldNode;
@@ -33,6 +34,7 @@ use function array_merge;
 use function array_pop;
 use function assert;
 use function count;
+use const PHP_INT_MAX;
 
 /**
  * An instance of this class is passed as the "this" context to all validators,
@@ -59,14 +61,58 @@ class ValidationContext extends ASTValidationContext
     /** @var SplObjectStorage */
     private $recursiveVariableUsages;
 
-    public function __construct(Schema $schema, DocumentNode $ast, TypeInfo $typeInfo)
+    /** @var int */
+    private $maxErrors;
+
+    /** @var bool */
+    private $aborted = false;
+
+    /**
+     * Without a maxErrors option the context does not limit errors, unlike
+     * DocumentValidator::validate(), which defaults it to DocumentValidator::DEFAULT_MAX_ERRORS.
+     *
+     * @param array{maxErrors?: int} $options
+     */
+    public function __construct(Schema $schema, DocumentNode $ast, TypeInfo $typeInfo, array $options = [])
     {
         parent::__construct($ast, $schema);
         $this->typeInfo                       = $typeInfo;
+        $this->maxErrors                      = $options['maxErrors'] ?? PHP_INT_MAX;
         $this->fragmentSpreads                = new SplObjectStorage();
         $this->recursivelyReferencedFragments = new SplObjectStorage();
         $this->variableUsages                 = new SplObjectStorage();
         $this->recursiveVariableUsages        = new SplObjectStorage();
+    }
+
+    /**
+     * @throws ValidationAborted
+     */
+    public function reportError(Error $error)
+    {
+        if ($this->aborted) {
+            throw new ValidationAborted();
+        }
+
+        if (count($this->errors) >= $this->maxErrors) {
+            $this->abort(new Error('Too many validation errors, error limit reached. Validation aborted.'));
+        }
+
+        $this->errors[] = $error;
+    }
+
+    /**
+     * Adds the error that aborts validation, once, and aborts validation.
+     *
+     * @throws ValidationAborted
+     */
+    private function abort(Error $error) : void
+    {
+        if (! $this->aborted) {
+            $this->errors[] = $error;
+            $this->aborted  = true;
+        }
+
+        throw new ValidationAborted();
     }
 
     /**
