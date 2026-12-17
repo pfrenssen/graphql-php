@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GraphQL\Tests\Type;
 
+use GraphQL\Error\Error;
 use GraphQL\GraphQL;
 use GraphQL\Tests\Executor\TestClasses\Dog;
 use GraphQL\Type\Definition\InterfaceType;
@@ -14,6 +15,8 @@ use GraphQL\Type\Definition\Type;
 use GraphQL\Type\Definition\UnionType;
 use GraphQL\Type\Schema;
 use PHPUnit\Framework\TestCase;
+use function array_keys;
+use function sprintf;
 
 final class QueryPlanTest extends TestCase
 {
@@ -972,5 +975,69 @@ final class QueryPlanTest extends TestCase
         self::assertEquals($expectedReferencedFields, $queryPlan->getReferencedFields());
         self::assertEquals($expectedItemSubFields, $queryPlan->subFields('Item'));
         self::assertEquals($expectedBuildingSubFields, $queryPlan->subFields('Building'));
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-mv4h-fwrm-xmjg
+     */
+    public function testQueryPlanAnalyzesEachFragmentOnce() : void
+    {
+        self::assertSame(['leaf'], array_keys($this->lookAheadOnFragments(60, '...F%1$d ...F%1$d')));
+    }
+
+    public function testQueryPlanThrowsPastTheLookAheadLimit() : void
+    {
+        $this->expectException(Error::class);
+        $this->expectExceptionMessage('Look-ahead exceeded the maximum number of fields: 100000.');
+        $this->lookAheadOnFragments(60, 'a { ...F%1$d } b { ...F%1$d }');
+    }
+
+    /**
+     * Builds fragments F0 ... F$depth where F0 selects leaf and each next one selects $selection,
+     * with the previous fragment index as its only argument, and returns the query plan of the root field.
+     *
+     * @return mixed[]
+     */
+    private function lookAheadOnFragments(int $depth, string $selection) : array
+    {
+        $child = null;
+        $child = new ObjectType([
+            'name'   => 'Child',
+            'fields' => static function () use (&$child) : array {
+                return [
+                    'leaf' => ['type' => Type::string()],
+                    'a'    => ['type' => $child],
+                    'b'    => ['type' => $child],
+                ];
+            },
+        ]);
+
+        $queryPlan = null;
+        $root      = new ObjectType([
+            'name'   => 'Query',
+            'fields' => [
+                'root' => [
+                    'type'    => $child,
+                    'resolve' => static function ($value, $args, $context, ResolveInfo $info) use (&$queryPlan) {
+                        $queryPlan = $info->lookAhead();
+
+                        return [];
+                    },
+                ],
+            ],
+        ]);
+
+        $document = "query { root { ...F{$depth} } } fragment F0 on Child { leaf }";
+        for ($i = 1; $i <= $depth; ++$i) {
+            $document .= " fragment F{$i} on Child { " . sprintf($selection, $i - 1) . ' }';
+        }
+
+        $result = GraphQL::executeQuery(new Schema(['query' => $root]), $document);
+        // The resolver throws past the limit, which the executor reports as an error of the result.
+        if ($result->errors !== []) {
+            throw $result->errors[0]->getPrevious() ?? $result->errors[0];
+        }
+
+        return $queryPlan->queryPlan();
     }
 }

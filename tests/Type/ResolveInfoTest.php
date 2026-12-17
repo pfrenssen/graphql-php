@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace GraphQL\Tests\Type;
 
+use GraphQL\Error\Error;
 use GraphQL\GraphQL;
 use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Definition\ResolveInfo;
 use GraphQL\Type\Definition\Type;
 use GraphQL\Type\Schema;
 use PHPUnit\Framework\TestCase;
+use function sprintf;
 
 class ResolveInfoTest extends TestCase
 {
@@ -377,5 +379,88 @@ class ResolveInfoTest extends TestCase
         self::assertTrue($hasCalled);
         self::assertEquals(['data' => ['article' => null]], $result);
         self::assertEquals($expectedDeepSelection, $actualDeepSelection);
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-mv4h-fwrm-xmjg
+     */
+    public function testFieldSelectionComputesEachFragmentOnce() : void
+    {
+        $selection = $this->lookAheadOnFragments(60, 'a', 'leaf', static function (ResolveInfo $info, int $depth) : array {
+            return $info->getFieldSelection($depth + 1);
+        });
+
+        self::assertSame(['leaf' => true], $selection);
+    }
+
+    public function testFieldSelectionThrowsPastTheLookAheadLimit() : void
+    {
+        $message = $this->lookAheadOnFragments(60, 'a b', 'leaf', static function (ResolveInfo $info, int $depth) : string {
+            try {
+                $info->getFieldSelection($depth + 1);
+            } catch (Error $error) {
+                return $error->getMessage();
+            }
+
+            return 'no error';
+        });
+
+        self::assertSame('Look-ahead exceeded the maximum number of fields: 100000.', $message);
+    }
+
+    public function testFieldSelectionMergesRepeatedFields() : void
+    {
+        $selection = $this->lookAheadOnFragments(1, 'a', 'leaf', static function (ResolveInfo $info) : array {
+            return $info->getFieldSelection(2);
+        });
+
+        self::assertSame(['leaf' => true], $selection);
+    }
+
+    /**
+     * Builds fragments F0 ... F$depth where F0 selects $leaf and each next one selects the fields named in $fields,
+     * each with a selection of the previous fragment, and runs $look on the resolve info of the root field.
+     *
+     * @return mixed
+     */
+    private function lookAheadOnFragments(int $depth, string $fields, string $leaf, callable $look)
+    {
+        $child = null;
+        $child = new ObjectType([
+            'name'   => 'Child',
+            'fields' => static function () use (&$child) : array {
+                return [
+                    'leaf' => ['type' => Type::string()],
+                    'a'    => ['type' => $child],
+                    'b'    => ['type' => $child],
+                ];
+            },
+        ]);
+
+        $result = null;
+        $query  = new ObjectType([
+            'name'   => 'Query',
+            'fields' => [
+                'root' => [
+                    'type'    => $child,
+                    'resolve' => static function ($value, $args, $context, ResolveInfo $info) use ($look, $depth, &$result) {
+                        $result = $look($info, $depth);
+
+                        return [];
+                    },
+                ],
+            ],
+        ]);
+
+        $document = "query { root { ...F{$depth} } } fragment F0 on Child { {$leaf} }";
+        $spread   = $fields === 'a' ? '...F%d ...F%d' : 'a { ...F%d } b { ...F%d }';
+        for ($i = 1; $i <= $depth; ++$i) {
+            $document .= " fragment F{$i} on Child { " . sprintf($spread, $i - 1, $i - 1) . ' }';
+        }
+
+        $executionResult = GraphQL::executeQuery(new Schema(['query' => $query]), $document);
+        self::assertSame([], $executionResult->errors);
+
+        return $result;
     }
 }
