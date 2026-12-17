@@ -69,9 +69,18 @@ use function sprintf;
  *
  * Optionally a custom TypeInfo instance may be provided. If not provided, one
  * will be created from the provided schema.
+ * Do not reuse a TypeInfo after validation aborted at the error limit.
+ *
+ * Options:
+ *
+ * - **maxErrors**:
+ *   Validation aborts with an additional error once it finds more errors than this.
+ *   Defaults to 100.
  */
 class DocumentValidator
 {
+    public const DEFAULT_MAX_ERRORS = 100;
+
     /** @var ValidationRule[] */
     private static $rules = [];
 
@@ -91,6 +100,7 @@ class DocumentValidator
      * Primary method for query validation. See class description for details.
      *
      * @param ValidationRule[]|null $rules
+     * @param array{maxErrors?: int} $options
      *
      * @return Error[]
      *
@@ -100,7 +110,8 @@ class DocumentValidator
         Schema $schema,
         DocumentNode $ast,
         ?array $rules = null,
-        ?TypeInfo $typeInfo = null
+        ?TypeInfo $typeInfo = null,
+        array $options = []
     ) {
         if ($rules === null) {
             $rules = static::allRules();
@@ -113,7 +124,7 @@ class DocumentValidator
 
         $typeInfo = $typeInfo ?? new TypeInfo($schema);
 
-        return static::visitUsingRules($schema, $typeInfo, $ast, $rules);
+        return static::visitUsingRules($schema, $typeInfo, $ast, $rules, $options);
     }
 
     /**
@@ -210,18 +221,30 @@ class DocumentValidator
      * This uses a specialized visitor which runs multiple visitors in parallel,
      * while maintaining the visitor skip and break API.
      *
-     * @param ValidationRule[] $rules
+     * @param ValidationRule[]       $rules
+     * @param array{maxErrors?: int} $options Validation options, see the class description.
      *
      * @return Error[]
      */
-    public static function visitUsingRules(Schema $schema, TypeInfo $typeInfo, DocumentNode $documentNode, array $rules)
-    {
-        $context  = new ValidationContext($schema, $documentNode, $typeInfo);
-        $visitors = [];
-        foreach ($rules as $rule) {
-            $visitors[] = $rule->getVisitor($context);
+    public static function visitUsingRules(
+        Schema $schema,
+        TypeInfo $typeInfo,
+        DocumentNode $documentNode,
+        array $rules,
+        array $options = []
+    ) {
+        $options += ['maxErrors' => self::DEFAULT_MAX_ERRORS];
+        $context  = new ValidationContext($schema, $documentNode, $typeInfo, $options);
+
+        try {
+            $visitors = [];
+            foreach ($rules as $rule) {
+                $visitors[] = $rule->getVisitor($context);
+            }
+            Visitor::visit($documentNode, Visitor::visitWithTypeInfo($typeInfo, Visitor::visitInParallel($visitors)));
+        } catch (ValidationAborted $e) {
+            // The context already holds the abort error.
         }
-        Visitor::visit($documentNode, Visitor::visitWithTypeInfo($typeInfo, Visitor::visitInParallel($visitors)));
 
         return $context->getErrors();
     }
