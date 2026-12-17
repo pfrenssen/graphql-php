@@ -5,12 +5,18 @@ declare(strict_types=1);
 namespace GraphQL\Tests\Validator;
 
 use GraphQL\Error\FormattedError;
+use GraphQL\Language\Parser;
 use GraphQL\Language\SourceLocation;
 use GraphQL\Type\Definition\InterfaceType;
 use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Definition\Type;
 use GraphQL\Type\Schema;
+use GraphQL\Utils\BuildSchema;
+use GraphQL\Validator\DocumentValidator;
 use GraphQL\Validator\Rules\OverlappingFieldsCanBeMerged;
+use function array_map;
+use function implode;
+use function range;
 
 class OverlappingFieldsCanBeMergedTest extends ValidatorTestCase
 {
@@ -1346,5 +1352,84 @@ class OverlappingFieldsCanBeMergedTest extends ValidatorTestCase
                 ),
             ]
         );
+    }
+
+    /**
+     * @return string[][]
+     */
+    public function deepFragmentChains() : array
+    {
+        $range = range(0, 9999);
+
+        return [
+            'fragments nested in fields'       => [self::fragmentsNestedInFields(10000)],
+            'fragment pairs spread directly'   => [
+                '{ a { ...P0 ...Q0 } } '
+                . implode(' ', array_map(static function (int $i) : string {
+                    return 'fragment P' . $i . ' on A { ...P' . ($i + 1) . ' } fragment Q' . $i . ' on A { ...Q' . ($i + 1) . ' }';
+                }, $range))
+                . ' fragment P10000 on A { f(x: 1) } fragment Q10000 on A { f(x: 2) }',
+            ],
+            'fragments spread directly'        => [
+                '{ a { f(x: 3) ...P0 } } '
+                . implode(' ', array_map(static function (int $i) : string {
+                    return 'fragment P' . $i . ' on A { ...P' . ($i + 1) . ' }';
+                }, $range))
+                . ' fragment P10000 on A { f(x: 1) }',
+            ],
+        ];
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-64g5-xmf8-4gxm
+     *
+     * @dataProvider deepFragmentChains
+     */
+    public function testStopsComparingTooDeeplyNestedFragments(string $query) : void
+    {
+        $schema = BuildSchema::build('type Query { a: A } type A { a: A f(x: Int): Int }');
+        $errors = DocumentValidator::validate($schema, Parser::parse($query), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertCount(1, $errors);
+        self::assertSame(
+            'Field comparison depth limit reached. Validation of overlapping fields aborted.',
+            $errors[0]->getMessage()
+        );
+    }
+
+    /**
+     * @return mixed[][]
+     */
+    public function fragmentChainsAroundTheDepthLimit() : array
+    {
+        return [
+            'at the limit'     => [256, 'Fields "a" conflict because subfields "a" conflict because'],
+            'beyond the limit' => [257, 'Field comparison depth limit reached.'],
+        ];
+    }
+
+    /**
+     * @dataProvider fragmentChainsAroundTheDepthLimit
+     */
+    public function testComparesFragmentChainsUpToTheDepthLimit(int $depth, string $expectedMessageStart) : void
+    {
+        $schema = BuildSchema::build('type Query { a: A } type A { a: A f(x: Int): Int }');
+        $errors = DocumentValidator::validate(
+            $schema,
+            Parser::parse(self::fragmentsNestedInFields($depth)),
+            [new OverlappingFieldsCanBeMerged()]
+        );
+
+        self::assertCount(1, $errors);
+        self::assertStringStartsWith($expectedMessageStart, $errors[0]->getMessage());
+    }
+
+    private static function fragmentsNestedInFields(int $depth) : string
+    {
+        $fragments = implode(' ', array_map(static function (int $i) : string {
+            return 'fragment P' . $i . ' on A { a { ...P' . ($i + 1) . ' } } fragment Q' . $i . ' on A { a { ...Q' . ($i + 1) . ' } }';
+        }, range(0, $depth - 1)));
+
+        return '{ a { ...P0 ...Q0 } } ' . $fragments . ' fragment P' . $depth . ' on A { f(x: 1) } fragment Q' . $depth . ' on A { f(x: 2) }';
     }
 }

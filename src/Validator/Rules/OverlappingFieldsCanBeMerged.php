@@ -13,6 +13,7 @@ use GraphQL\Language\AST\InlineFragmentNode;
 use GraphQL\Language\AST\Node;
 use GraphQL\Language\AST\NodeKind;
 use GraphQL\Language\AST\SelectionSetNode;
+use GraphQL\Language\Parser;
 use GraphQL\Language\Printer;
 use GraphQL\Type\Definition\CompositeType;
 use GraphQL\Type\Definition\InterfaceType;
@@ -22,6 +23,7 @@ use GraphQL\Type\Definition\ObjectType;
 use GraphQL\Type\Definition\Type;
 use GraphQL\Utils\PairSet;
 use GraphQL\Utils\TypeInfo;
+use GraphQL\Validator\ValidationAborted;
 use GraphQL\Validator\ValidationContext;
 use SplObjectStorage;
 use function array_keys;
@@ -62,6 +64,22 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
     /** @var int */
     private $comparisonLimit;
 
+    /**
+     * The number of nested field and fragment comparisons in progress. It is
+     * bounded to avoid a stack overflow on deep chains of nested fragments.
+     *
+     * @var int
+     */
+    private $comparisonDepth = 0;
+
+    /**
+     * Whether the comparison depth limit was reached while validating the
+     * current document. The rule then skips all further comparisons.
+     *
+     * @var bool
+     */
+    private $aborted = false;
+
     public function __construct(int $comparisonLimit = self::DEFAULT_MAX_COMPARISON_COUNT)
     {
         $this->comparisonLimit = $comparisonLimit;
@@ -72,14 +90,28 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
         $this->comparedFragmentPairs        = new PairSet();
         $this->cachedFieldsAndFragmentNames = new SplObjectStorage();
         $this->comparisonCount              = 0;
+        $this->comparisonDepth              = 0;
+        $this->aborted                      = false;
 
         return [
             NodeKind::SELECTION_SET => function (SelectionSetNode $selectionSet) use ($context) : void {
-                $conflicts = $this->findConflictsWithinSelectionSet(
-                    $context,
-                    $context->getParentType(),
-                    $selectionSet
-                );
+                if ($this->aborted) {
+                    return;
+                }
+
+                try {
+                    $conflicts = $this->findConflictsWithinSelectionSet(
+                        $context,
+                        $context->getParentType(),
+                        $selectionSet
+                    );
+                } catch (ValidationAborted $e) {
+                    $this->aborted         = true;
+                    $this->comparisonDepth = 0;
+                    $context->reportError(new Error('Field comparison depth limit reached. Validation of overlapping fields aborted.'));
+
+                    return;
+                }
 
                 foreach ($conflicts as $conflict) {
                     [[$responseName, $reason], $fields1, $fields2] = $conflict;
@@ -91,6 +123,26 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
                 }
             },
         ];
+    }
+
+    /**
+     * Aborts the comparisons once they nest deeper than the parser recursion
+     * limit, before the call stack overflows.
+     *
+     * @throws ValidationAborted
+     */
+    private function enterFieldComparison() : void
+    {
+        if ($this->comparisonDepth >= Parser::DEFAULT_RECURSION_LIMIT) {
+            throw new ValidationAborted();
+        }
+
+        ++$this->comparisonDepth;
+    }
+
+    private function leaveFieldComparison() : void
+    {
+        --$this->comparisonDepth;
     }
 
     /**
@@ -480,6 +532,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
         $selectionSet1 = $ast1->selectionSet;
         $selectionSet2 = $ast2->selectionSet;
         if ($selectionSet1 && $selectionSet2) {
+            $this->enterFieldComparison();
             $conflicts = $this->findConflictsBetweenSubSelectionSets(
                 $context,
                 $areMutuallyExclusive,
@@ -488,6 +541,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
                 Type::getNamedType($type2),
                 $selectionSet2
             );
+            $this->leaveFieldComparison();
 
             return $this->subfieldConflicts(
                 $conflicts,
@@ -767,6 +821,11 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
         // (E) Then collect any conflicts between the provided collection of fields
         // and any fragment names found in the given fragment.
         $fragmentNames2Length = count($fragmentNames2);
+        if ($fragmentNames2Length === 0) {
+            return;
+        }
+
+        $this->enterFieldComparison();
         for ($i = 0; $i < $fragmentNames2Length; $i++) {
             $this->collectConflictsBetweenFieldsAndFragment(
                 $context,
@@ -777,6 +836,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
                 $fragmentNames2[$i]
             );
         }
+        $this->leaveFieldComparison();
     }
 
     /**
@@ -864,9 +924,16 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
             $fieldMap2
         );
 
+        $fragmentNames1Length = count($fragmentNames1);
+        $fragmentNames2Length = count($fragmentNames2);
+        if ($fragmentNames1Length === 0 && $fragmentNames2Length === 0) {
+            return;
+        }
+
+        $this->enterFieldComparison();
+
         // (G) Then collect conflicts between the first fragment and any nested
         // fragments spread in the second fragment.
-        $fragmentNames2Length = count($fragmentNames2);
         for ($j = 0; $j < $fragmentNames2Length; $j++) {
             $this->collectConflictsBetweenFragments(
                 $context,
@@ -879,7 +946,6 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
 
         // (G) Then collect conflicts between the second fragment and any nested
         // fragments spread in the first fragment.
-        $fragmentNames1Length = count($fragmentNames1);
         for ($i = 0; $i < $fragmentNames1Length; $i++) {
             $this->collectConflictsBetweenFragments(
                 $context,
@@ -889,6 +955,8 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
                 $fragmentName2
             );
         }
+
+        $this->leaveFieldComparison();
     }
 
     /**
