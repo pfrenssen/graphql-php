@@ -10,10 +10,9 @@ drupal/graphql 4.x, which requires `webonyx/graphql-php` ^14.
 They are not supported by the webonyx/graphql-php maintainers: do not report problems with them
 upstream. Upgrade to 15.x where you can.
 
-Each advisory is one commit on its own branch, stacked on `14.x` in the order below. Branch
-[`14.x-GHSA-xvw9-jpc5-m6cj`](https://github.com/pfrenssen/graphql-php/tree/14.x-GHSA-xvw9-jpc5-m6cj)
-contains all of them. Each pull request names the upstream commit it ports and the proof of concept
-results before and after the fix.
+Branch [`14.x`](https://github.com/pfrenssen/graphql-php/tree/14.x) contains all of them. Each
+advisory is one commit, merged in the order below through its own pull request, which names the
+upstream commit it ports and the proof of concept results before and after the fix.
 
 | Pull request | Advisory |
 |---|---|
@@ -44,8 +43,8 @@ Not backported:
 To use the backports with Composer, apply
 [`backports/webonyx-graphql-php-14.11.10-security.patch`](backports/webonyx-graphql-php-14.11.10-security.patch)
 to `webonyx/graphql-php` 14.11.10 with
-[cweagans/composer-patches](https://github.com/cweagans/composer-patches). It is the combined diff
-of the branches above, limited to `src/`, because the package archive does not contain `tests/`.
+[cweagans/composer-patches](https://github.com/cweagans/composer-patches). It is the diff between
+`v14.11.10` and `14.x`, limited to `src/`, because the package archive does not contain `tests/`.
 Copy it into your project rather than referencing it by URL. `composer audit` still reports the
 advisories for 14.11.10, because it checks only the version.
 
