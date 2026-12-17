@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace GraphQL\Tests\Validator;
 
+use Closure;
+use GraphQL\Error\Error;
 use GraphQL\Error\FormattedError;
 use GraphQL\Language\Parser;
 use GraphQL\Language\SourceLocation;
@@ -15,8 +17,10 @@ use GraphQL\Utils\BuildSchema;
 use GraphQL\Validator\DocumentValidator;
 use GraphQL\Validator\Rules\OverlappingFieldsCanBeMerged;
 use function array_map;
+use function count;
 use function implode;
 use function range;
+use function str_repeat;
 
 class OverlappingFieldsCanBeMergedTest extends ValidatorTestCase
 {
@@ -1352,6 +1356,285 @@ class OverlappingFieldsCanBeMergedTest extends ValidatorTestCase
                 ),
             ]
         );
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-vfv6-vf9f-x8h6
+     */
+    public function testStopsAfterTooManyConflicts() : void
+    {
+        $schema = BuildSchema::build('type Query { f(x: String): String }');
+
+        $fields = self::repeat(static function (int $i) : string {
+            return 'f(x: "' . $i . '")';
+        }, range(0, 299));
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ ' . $fields . ' }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame(['Field conflict limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testReportsConflictsUpToTheCap() : void
+    {
+        $schema = BuildSchema::build('type Query { f(x: Int): Int }');
+
+        $fields = self::repeat(static function (int $i) : string {
+            return 'a' . $i . ': f(x: 1) a' . $i . ': f(x: 2)';
+        }, range(1, 100));
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ ' . $fields . ' }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertCount(100, $errors);
+    }
+
+    public function testLocatesTheConflictThatExceedsTheCap() : void
+    {
+        $schema = BuildSchema::build('type Query { f(x: Int): Int }');
+
+        $fields = self::repeat(static function (int $i) : string {
+            return 'a' . $i . ': f(x: 1) a' . $i . ': f(x: 2)';
+        }, range(1, 101));
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ ' . $fields . ' }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame(['Field conflict limit reached. Validation aborted.'], self::messages($errors));
+        self::assertCount(2, $errors[0]->getLocations());
+    }
+
+    public function testLowersTheConflictCapWithMaxFieldConflicts() : void
+    {
+        $schema = BuildSchema::build('type Query { f(x: Int): Int }');
+
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ a: f(x: 1) a: f(x: 2) b: f(x: 1) b: f(x: 2) }'), [new OverlappingFieldsCanBeMerged()], null, ['maxFieldConflicts' => 1]);
+
+        self::assertSame(['Field conflict limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testStopsComparingFragmentsAfterTooManyComparisons() : void
+    {
+        $schema = BuildSchema::build('type Query { hello: String }');
+
+        $spreads   = self::repeat(static function (int $i) : string {
+            return '...F' . $i;
+        }, range(0, 999));
+        $fragments = self::repeat(static function (int $i) : string {
+            return 'fragment F' . $i . ' on Query { hello }';
+        }, range(0, 999));
+        $errors    = DocumentValidator::validate($schema, Parser::parse('{ ' . $spreads . ' } ' . $fragments), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame(['Field comparison work limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testStopsAfterTooManyFieldComparisons() : void
+    {
+        $schema = BuildSchema::build('type Query { node: Node } type Node { id: ID }');
+
+        $fields = self::repeat(static function (int $i) : string {
+            return 'node { id' . $i . ': id }';
+        }, range(0, 19));
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ ' . $fields . ' }'), [new OverlappingFieldsCanBeMerged()], null, ['maxFieldComparisonWork' => 100]);
+
+        self::assertSame(['Field comparison work limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testKeepsRepeatedFieldsWithInlineFragmentsOnDifferentTypes() : void
+    {
+        $schema = BuildSchema::build('interface I { id: ID } type A implements I { id: ID, v: Int } type B implements I { id: ID, v: String } type Query { i: I }');
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ i { ... on A { v } } i { ... on B { v } } }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertCount(1, $errors);
+    }
+
+    public function testKeepsRepeatedFieldsWithDifferentlyAliasedSubfields() : void
+    {
+        $schema = BuildSchema::build('type Query { a: A } type A { f: Int g: Int h: Int }');
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ a { f: g } a { g } a { g: h } }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertCount(1, $errors);
+    }
+
+    /**
+     * @return mixed[][]
+     */
+    public function validationOptions() : array
+    {
+        return [
+            'completed'             => [[]],
+            'comparison work limit' => [['maxFieldComparisonWork' => 0]],
+            'conflict limit'        => [['maxFieldConflicts' => 0]],
+            'error limit'           => [['maxErrors' => 0]],
+        ];
+    }
+
+    /**
+     * @param array<string, int> $options
+     *
+     * @dataProvider validationOptions
+     */
+    public function testReleasesCachesAfterValidation(array $options) : void
+    {
+        $schema = BuildSchema::build('type Query { f(x: Int): Int o: Query }');
+        $rule   = new OverlappingFieldsCanBeMerged();
+
+        DocumentValidator::validate($schema, Parser::parse('{ ...A ...B f(x: 1) f(x: 1) f(x: 2) o { f(x: 1) } o { f(x: 1) } } fragment A on Query { f(x: 1) } fragment B on Query { f(x: 2) }'), [$rule], null, $options);
+
+        $state = Closure::bind(function () : array {
+            return [
+                count($this->cachedFieldsAndFragmentNames)
+                + count($this->selectionSetFingerprints)
+                + count($this->printedValues)
+                + count($this->sameFieldArguments),
+                $this->comparedFragmentPairs->has('A', 'B', false),
+            ];
+        }, $rule, OverlappingFieldsCanBeMerged::class)();
+
+        self::assertSame([0, false], $state);
+    }
+
+    public function testStopsComparingFragmentsWithoutCommonResponseNames() : void
+    {
+        $schema = BuildSchema::build('type Query { hello: String }');
+
+        $spreads   = self::repeat(static function (int $i) : string {
+            return '...F' . $i;
+        }, range(0, 999));
+        $fragments = self::repeat(static function (int $i) : string {
+            return 'fragment F' . $i . ' on Query { hello' . $i . ': hello }';
+        }, range(0, 999));
+        $errors    = DocumentValidator::validate($schema, Parser::parse('{ ' . $spreads . ' } ' . $fragments), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame(['Field comparison work limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testStopsComparingUndefinedFragments() : void
+    {
+        $schema = BuildSchema::build('type Query { hello: String }');
+
+        $spreads = self::repeat(static function (int $i) : string {
+            return '...F' . $i;
+        }, range(0, 1499));
+        $errors  = DocumentValidator::validate($schema, Parser::parse('{ ' . $spreads . ' }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame(['Field comparison work limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testAcceptsSharedFragmentsSpreadByManyFragments() : void
+    {
+        $schema = BuildSchema::build('type Query { u: U } type U { a: String, b: String, c: String }');
+
+        $leafSpreads   = self::repeat(static function (int $j) : string {
+            return '...L' . $j;
+        }, range(1, 50));
+        $leafFragments = self::repeat(static function (int $j) : string {
+            return 'fragment L' . $j . ' on U { a b }';
+        }, range(1, 50));
+        $midFragments  = self::repeat(static function (int $i) use ($leafSpreads) : string {
+            return 'fragment M' . $i . ' on U { c ' . $leafSpreads . ' }';
+        }, range(1, 50));
+        $midSpreads    = self::repeat(static function (int $i) : string {
+            return '...M' . $i;
+        }, range(1, 50));
+        $errors        = DocumentValidator::validate($schema, Parser::parse('{ u { ' . $midSpreads . ' } } ' . $midFragments . ' ' . $leafFragments), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame([], $errors);
+    }
+
+    public function testChargesComparedArgumentsToTheBudget() : void
+    {
+        $schema = BuildSchema::build('type Query { f: Int }');
+
+        $argument          = static function (int $i) : string {
+            return 'a' . $i . ': 1';
+        };
+        $arguments         = self::repeat($argument, range(0, 199));
+        $reversedArguments = self::repeat($argument, range(199, 0, -1));
+        $errors            = DocumentValidator::validate($schema, Parser::parse('{ f(' . $arguments . ') f(' . $reversedArguments . ') }'), [new OverlappingFieldsCanBeMerged()], null, ['maxFieldComparisonWork' => 100]);
+
+        self::assertSame(['Field comparison work limit reached. Validation aborted.'], self::messages($errors));
+    }
+
+    public function testAbbreviatesLongConflictMessages() : void
+    {
+        $schema = BuildSchema::build('type Query { a: A } type A { f(x: Int): Int }');
+
+        $fields1 = self::repeat(static function (int $i) : string {
+            return 'x' . $i . ': f(x: 1)';
+        }, range(0, 99));
+        $fields2 = self::repeat(static function (int $i) : string {
+            return 'x' . $i . ': f(x: 2)';
+        }, range(0, 99));
+        $errors  = DocumentValidator::validate($schema, Parser::parse('{ a { ' . $fields1 . ' } a { ' . $fields2 . ' } }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertCount(1, $errors);
+        self::assertStringEndsWith('.... Use different aliases on the fields to fetch both if this was intentional.', $errors[0]->getMessage());
+        self::assertCount(40, $errors[0]->getLocations());
+    }
+
+    public function testCountsNestedConflictOnce() : void
+    {
+        $schema = BuildSchema::build('type Query { a: A } type A { a: A, f(x: Int): Int }');
+
+        $nesting = str_repeat('a { ', 150);
+        $closing = str_repeat('} ', 150);
+        $errors  = DocumentValidator::validate($schema, Parser::parse('{ ' . $nesting . ' f(x: 1) ' . $closing . ' ' . $nesting . ' f(x: 2) ' . $closing . ' }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertCount(1, $errors);
+        self::assertStringStartsWith(
+            'Fields "a" conflict because subfields "a" conflict because subfields "a" conflict because',
+            $errors[0]->getMessage()
+        );
+        self::assertCount(40, $errors[0]->getLocations());
+    }
+
+    /**
+     * Covers the GHSA-fc86-6rv6-2jpm proof of concept, a valid document.
+     */
+    public function testDeduplicatesRepeatedInlineFragmentsWithSubSelections() : void
+    {
+        $schema = BuildSchema::build('type Query { field: Node } type Node { f: Node, g: Node, x: String }');
+
+        $inner  = str_repeat('... on Node { x } ', 100);
+        $outer  = str_repeat('... on Node { f { ' . $inner . ' } } ', 200);
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ field { ' . $outer . ' } }'));
+
+        self::assertSame([], $errors);
+    }
+
+    public function testDeduplicatesRepeatedFieldsBetweenSelectionSets() : void
+    {
+        $schema = BuildSchema::build('type Query { root: Root } type Root { node: Node, id: ID } type Node { id: ID }');
+
+        $fields = str_repeat('node { __typename } ', 400);
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ root { ' . $fields . ' } root { ' . $fields . ' id } }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame([], $errors);
+    }
+
+    public function testDeduplicatesRepeatedFieldsWithSubSelections() : void
+    {
+        $schema = BuildSchema::build('type Query { node: Node } type Node { id: ID }');
+
+        $fields = str_repeat('node { __typename } ', 400);
+        $errors = DocumentValidator::validate($schema, Parser::parse('{ ' . $fields . ' }'), [new OverlappingFieldsCanBeMerged()]);
+
+        self::assertSame([], $errors);
+    }
+
+    /**
+     * @param int[] $values
+     */
+    private static function repeat(callable $selection, array $values) : string
+    {
+        return implode(' ', array_map($selection, $values));
+    }
+
+    /**
+     * @param Error[] $errors
+     *
+     * @return string[]
+     */
+    private static function messages(array $errors) : array
+    {
+        return array_map(static function (Error $error) : string {
+            return $error->getMessage();
+        }, $errors);
     }
 
     /**

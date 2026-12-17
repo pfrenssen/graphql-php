@@ -9,6 +9,7 @@ use GraphQL\Language\AST\NodeKind;
 use GraphQL\Language\AST\OperationDefinitionNode;
 use GraphQL\Language\Parser;
 use GraphQL\Utils\BuildSchema;
+use GraphQL\Utils\TypeInfo;
 use GraphQL\Validator\DocumentValidator;
 use GraphQL\Validator\Rules\CustomValidationRule;
 use GraphQL\Validator\Rules\NoUndefinedVariables;
@@ -275,6 +276,34 @@ class ValidationTest extends ValidatorTestCase
         );
 
         self::assertSame([], $errors);
+    }
+
+    public function testRejectsFieldComparisonWorkAfterAbort() : void
+    {
+        $context = self::contextAbortedByFragmentWork();
+
+        $this->expectException(ValidationAborted::class);
+        $context->spendFieldComparisonWork(1);
+    }
+
+    public function testRejectsFieldConflictsAfterAbort() : void
+    {
+        $context = self::contextAbortedByFragmentWork();
+
+        $this->expectException(ValidationAborted::class);
+        $context->countFieldConflict([]);
+    }
+
+    private static function contextAbortedByFragmentWork() : ValidationContext
+    {
+        $schema  = BuildSchema::build('type Query { s: String }');
+        $context = new ValidationContext($schema, Parser::parse('{ s }'), new TypeInfo($schema), ['maxFragmentWork' => 0]);
+        try {
+            $context->spendFragmentWork(1);
+        } catch (ValidationAborted $e) {
+        }
+
+        return $context;
     }
 
     /**
