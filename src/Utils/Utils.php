@@ -16,6 +16,7 @@ use InvalidArgumentException;
 use LogicException;
 use stdClass;
 use Traversable;
+use function abs;
 use function array_keys;
 use function array_map;
 use function array_reduce;
@@ -49,6 +50,7 @@ use function range;
 use function restore_error_handler;
 use function set_error_handler;
 use function sprintf;
+use function strlen;
 use function strtolower;
 use function unpack;
 
@@ -636,13 +638,19 @@ class Utils
     {
         $optionsByDistance = [];
         $threshold         = mb_strlen($input) * 0.4 + 1;
+        $inputLowerCase    = strtolower($input);
+        $inputLength       = strlen($input);
         foreach ($options as $option) {
             if ($input === $option) {
                 $distance = 0;
+            } elseif ($inputLowerCase === strtolower($option)) {
+                $distance = 1;
+            } elseif (abs(strlen($option) - $inputLength) > $threshold) {
+                // levenshtein() costs time proportional to the product of the lengths and is never
+                // below their difference, so an oversized input does not need to be compared.
+                continue;
             } else {
-                $distance = (strtolower($input) === strtolower($option)
-                    ? 1
-                    : levenshtein($input, $option));
+                $distance = levenshtein($input, $option);
             }
             if ($distance > $threshold) {
                 continue;

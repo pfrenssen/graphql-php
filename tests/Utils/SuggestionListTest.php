@@ -6,6 +6,7 @@ namespace GraphQL\Tests\Utils;
 
 use GraphQL\Utils\Utils;
 use PHPUnit\Framework\TestCase;
+use function str_repeat;
 
 class SuggestionListTest extends TestCase
 {
@@ -41,6 +42,14 @@ class SuggestionListTest extends TestCase
         self::assertEquals(
             Utils::suggestionList('abc', ['a', 'ab', 'abc']),
             ['abc', 'ab', 'a']
+        );
+    }
+
+    public function testSkipsOptionsForOversizedInput() : void
+    {
+        self::assertEquals(
+            Utils::suggestionList(str_repeat("\u{00e9}", 1000000), ['RED', 'GREEN']),
+            []
         );
     }
 }
