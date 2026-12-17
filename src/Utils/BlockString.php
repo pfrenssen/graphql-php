@@ -8,9 +8,10 @@ use function array_pop;
 use function array_shift;
 use function count;
 use function implode;
-use function mb_strlen;
-use function mb_substr;
 use function preg_split;
+use function strlen;
+use function strspn;
+use function substr;
 use function trim;
 
 class BlockString
@@ -34,7 +35,7 @@ class BlockString
             $line   = $lines[$i];
             $indent = self::leadingWhitespace($line);
 
-            if ($indent >= mb_strlen($line) ||
+            if ($indent >= strlen($line) ||
                 ($commonIndent !== null && $indent >= $commonIndent)
             ) {
                 continue;
@@ -49,7 +50,7 @@ class BlockString
         if ($commonIndent) {
             for ($i = 1; $i < $linesLength; $i++) {
                 $line      = $lines[$i];
-                $lines[$i] = mb_substr($line, $commonIndent);
+                $lines[$i] = (string) substr($line, $commonIndent);
             }
         }
 
@@ -65,13 +66,11 @@ class BlockString
         return implode("\n", $lines);
     }
 
+    /**
+     * Indentation is ASCII, so counting bytes equals counting characters.
+     */
     private static function leadingWhitespace($str)
     {
-        $i = 0;
-        while ($i < mb_strlen($str) && ($str[$i] === ' ' || $str[$i] === '\t')) {
-            $i++;
-        }
-
-        return $i;
+        return strspn($str, " \t");
     }
 }
