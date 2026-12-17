@@ -135,6 +135,9 @@ use function sprintf;
  */
 class Parser
 {
+    /** @api */
+    public const DEFAULT_RECURSION_LIMIT = 256;
+
     /**
      * Given a GraphQL source, parses it into a `GraphQL\Language\AST\DocumentNode`.
      * Throws `GraphQL\Error\SyntaxError` if a syntax error is encountered.
@@ -175,6 +178,12 @@ class Parser
      *
      *   Note: this feature is experimental and may change or be removed in the
      *   future.)
+     *
+     * recursionLimit: int,
+     *   Limits the depth of recursion during parsing to prevent stack overflows
+     *   from deeply nested queries. The counter is shared across
+     *   `parseSelectionSet`, `parseValueLiteral` and `parseTypeReference`.
+     *   Defaults to 256. Set to 0 to disable the limit.
      *
      * @param Source|string $source
      * @param bool[]        $options
@@ -301,6 +310,12 @@ class Parser
     /** @var Lexer */
     private $lexer;
 
+    /** @var int */
+    private $recursionDepth = 0;
+
+    /** @var int */
+    private $recursionLimit;
+
     /**
      * @param Source|string $source
      * @param bool[]        $options
@@ -309,6 +324,7 @@ class Parser
     {
         $sourceObj   = $source instanceof Source ? $source : new Source($source);
         $this->lexer = new Lexer($sourceObj, $options);
+        $this->recursionLimit = (int) ($options['recursionLimit'] ?? self::DEFAULT_RECURSION_LIMIT);
     }
 
     /**
@@ -322,6 +338,18 @@ class Parser
         }
 
         return null;
+    }
+
+    /**
+     * @throws SyntaxError
+     */
+    private function increaseRecursionDepth() : void
+    {
+        if ($this->recursionLimit > 0 && $this->recursionDepth >= $this->recursionLimit) {
+            throw new SyntaxError($this->lexer->source, $this->lexer->token->start, sprintf('Recursion depth limit of %d exceeded', $this->recursionLimit));
+        }
+
+        ++$this->recursionDepth;
     }
 
     /**
@@ -653,20 +681,26 @@ class Parser
 
     private function parseSelectionSet() : SelectionSetNode
     {
-        $start = $this->lexer->token;
+        $this->increaseRecursionDepth();
 
-        return new SelectionSetNode(
-            [
-                'selections' => $this->many(
-                    Token::BRACE_L,
-                    function () : SelectionNode {
-                        return $this->parseSelection();
-                    },
-                    Token::BRACE_R
-                ),
-                'loc'        => $this->loc($start),
-            ]
-        );
+        try {
+            $start = $this->lexer->token;
+
+            return new SelectionSetNode(
+                [
+                    'selections' => $this->many(
+                        Token::BRACE_L,
+                        function () : SelectionNode {
+                            return $this->parseSelection();
+                        },
+                        Token::BRACE_R
+                    ),
+                    'loc'        => $this->loc($start),
+                ]
+            );
+        } finally {
+            --$this->recursionDepth;
+        }
     }
 
     /**
@@ -859,62 +893,68 @@ class Parser
      */
     private function parseValueLiteral(bool $isConst) : ValueNode
     {
-        $token = $this->lexer->token;
-        switch ($token->kind) {
-            case Token::BRACKET_L:
-                return $this->parseArray($isConst);
-            case Token::BRACE_L:
-                return $this->parseObject($isConst);
-            case Token::INT:
-                $this->lexer->advance();
+        $this->increaseRecursionDepth();
 
-                return new IntValueNode([
-                    'value' => $token->value,
-                    'loc'   => $this->loc($token),
-                ]);
-            case Token::FLOAT:
-                $this->lexer->advance();
-
-                return new FloatValueNode([
-                    'value' => $token->value,
-                    'loc'   => $this->loc($token),
-                ]);
-            case Token::STRING:
-            case Token::BLOCK_STRING:
-                return $this->parseStringLiteral();
-            case Token::NAME:
-                if ($token->value === 'true' || $token->value === 'false') {
+        try {
+            $token = $this->lexer->token;
+            switch ($token->kind) {
+                case Token::BRACKET_L:
+                    return $this->parseArray($isConst);
+                case Token::BRACE_L:
+                    return $this->parseObject($isConst);
+                case Token::INT:
                     $this->lexer->advance();
 
-                    return new BooleanValueNode([
-                        'value' => $token->value === 'true',
-                        'loc'   => $this->loc($token),
-                    ]);
-                }
-
-                if ($token->value === 'null') {
-                    $this->lexer->advance();
-
-                    return new NullValueNode([
-                        'loc' => $this->loc($token),
-                    ]);
-                } else {
-                    $this->lexer->advance();
-
-                    return new EnumValueNode([
+                    return new IntValueNode([
                         'value' => $token->value,
                         'loc'   => $this->loc($token),
                     ]);
-                }
-                break;
+                case Token::FLOAT:
+                    $this->lexer->advance();
 
-            case Token::DOLLAR:
-                if (! $isConst) {
-                    return $this->parseVariable();
-                }
-                break;
+                    return new FloatValueNode([
+                        'value' => $token->value,
+                        'loc'   => $this->loc($token),
+                    ]);
+                case Token::STRING:
+                case Token::BLOCK_STRING:
+                    return $this->parseStringLiteral();
+                case Token::NAME:
+                    if ($token->value === 'true' || $token->value === 'false') {
+                        $this->lexer->advance();
+
+                        return new BooleanValueNode([
+                            'value' => $token->value === 'true',
+                            'loc'   => $this->loc($token),
+                        ]);
+                    }
+
+                    if ($token->value === 'null') {
+                        $this->lexer->advance();
+
+                        return new NullValueNode([
+                            'loc' => $this->loc($token),
+                        ]);
+                    } else {
+                        $this->lexer->advance();
+
+                        return new EnumValueNode([
+                            'value' => $token->value,
+                            'loc'   => $this->loc($token),
+                        ]);
+                    }
+                    break;
+
+                case Token::DOLLAR:
+                    if (! $isConst) {
+                        return $this->parseVariable();
+                    }
+                    break;
+            }
+            throw $this->unexpected();
+        } finally {
+            --$this->recursionDepth;
         }
-        throw $this->unexpected();
     }
 
     private function parseStringLiteral() : StringValueNode
@@ -1036,26 +1076,32 @@ class Parser
      */
     private function parseTypeReference() : TypeNode
     {
-        $start = $this->lexer->token;
+        $this->increaseRecursionDepth();
 
-        if ($this->skip(Token::BRACKET_L)) {
-            $type = $this->parseTypeReference();
-            $this->expect(Token::BRACKET_R);
-            $type = new ListTypeNode([
-                'type' => $type,
-                'loc'  => $this->loc($start),
-            ]);
-        } else {
-            $type = $this->parseNamedType();
-        }
-        if ($this->skip(Token::BANG)) {
-            return new NonNullTypeNode([
-                'type' => $type,
-                'loc'  => $this->loc($start),
-            ]);
-        }
+        try {
+            $start = $this->lexer->token;
 
-        return $type;
+            if ($this->skip(Token::BRACKET_L)) {
+                $type = $this->parseTypeReference();
+                $this->expect(Token::BRACKET_R);
+                $type = new ListTypeNode([
+                    'type' => $type,
+                    'loc'  => $this->loc($start),
+                ]);
+            } else {
+                $type = $this->parseNamedType();
+            }
+            if ($this->skip(Token::BANG)) {
+                return new NonNullTypeNode([
+                    'type' => $type,
+                    'loc'  => $this->loc($start),
+                ]);
+            }
+
+            return $type;
+        } finally {
+            --$this->recursionDepth;
+        }
     }
 
     private function parseNamedType() : NamedTypeNode
