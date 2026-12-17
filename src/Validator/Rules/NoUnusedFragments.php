@@ -41,10 +41,8 @@ class NoUnusedFragments extends ValidationRule
                 'leave' => function () use ($context) : void {
                     $fragmentNameUsed = [];
 
-                    foreach ($this->operationDefs as $operation) {
-                        foreach ($context->getRecursivelyReferencedFragments($operation) as $fragment) {
-                            $fragmentNameUsed[$fragment->name->value] = true;
-                        }
+                    foreach ($context->getRecursivelyReferencedFragmentsForOperations($this->operationDefs) as $fragment) {
+                        $fragmentNameUsed[$fragment->name->value] = true;
                     }
 
                     foreach ($this->fragmentDefs as $fragmentDef) {
