@@ -183,6 +183,8 @@ class Parser
      *   Limits the depth of recursion during parsing to prevent stack overflows
      *   from deeply nested queries. The counter is shared across
      *   `parseSelectionSet`, `parseValueLiteral` and `parseTypeReference`.
+     *   A fragment spread counts like a field whose selection set is the
+     *   selection set of the fragment.
      *   Defaults to 256. Set to 0 to disable the limit.
      *
      * @param Source|string $source
@@ -317,6 +319,41 @@ class Parser
     private $recursionLimit;
 
     /**
+     * Fragment name of the definition being parsed, empty for operations.
+     *
+     * @var string
+     */
+    private $definitionName = '';
+
+    /**
+     * Deepest recursion depth reached within the selection set of the fragment definition being parsed.
+     *
+     * @var int
+     */
+    private $deepestRecursionDepth = 0;
+
+    /**
+     * Deepest recursion depth within each fragment definition by fragment name.
+     *
+     * @var array<string, int>
+     */
+    private $fragmentDepths = [];
+
+    /**
+     * Deepest recursion depth of a spread, keyed by definition name, then by spread fragment name.
+     *
+     * @var array<string, array<string, int>>
+     */
+    private $spreadDepths = [];
+
+    /**
+     * Position of the first fragment spread by definition name.
+     *
+     * @var array<string, int>
+     */
+    private $firstSpreadPositions = [];
+
+    /**
      * @param Source|string $source
      * @param bool[]        $options
      */
@@ -350,6 +387,11 @@ class Parser
         }
 
         ++$this->recursionDepth;
+        if ($this->recursionDepth <= $this->deepestRecursionDepth) {
+            return;
+        }
+
+        $this->deepestRecursionDepth = $this->recursionDepth;
     }
 
     /**
@@ -505,7 +547,7 @@ class Parser
     {
         $start = $this->lexer->token;
 
-        return new DocumentNode([
+        $document = new DocumentNode([
             'definitions' => $this->many(
                 Token::SOF,
                 function () {
@@ -515,6 +557,88 @@ class Parser
             ),
             'loc'         => $this->loc($start),
         ]);
+
+        if ($this->recursionLimit > 0) {
+            $this->enforceRecursionLimitThroughFragmentSpreads();
+        }
+
+        return $document;
+    }
+
+    /**
+     * Enforces the recursion limit through fragment spreads, counting each like a field whose selection set is the selection set of the fragment.
+     *
+     * @throws SyntaxError
+     */
+    private function enforceRecursionLimitThroughFragmentSpreads() : void
+    {
+        /** @var array<string, int> $depthByFragment */
+        $depthByFragment  = [];
+        $onPath           = [];
+        $cyclicDefinition = null;
+        foreach ($this->spreadDepths as $root => $rootSpreadDepths) {
+            // Array keys that look like integers are cast to int.
+            $root = (string) $root;
+            if (isset($depthByFragment[$root])) {
+                continue;
+            }
+
+            $frames        = [[$root, array_keys($rootSpreadDepths), 0, $this->fragmentDepths[$root] ?? 0]];
+            $onPath[$root] = true;
+            while ($frames !== []) {
+                $top = count($frames) - 1;
+                [$name, $spreadNames, $spreadIndex, $depth] = $frames[$top];
+
+                $spreadName = $spreadNames[$spreadIndex] ?? null;
+                if ($spreadName === null) {
+                    array_pop($frames);
+                    unset($onPath[$name]);
+                    $depthByFragment[$name] = $depth;
+                    continue;
+                }
+
+                $spreadName          = (string) $spreadName;
+                $spreadFragmentDepth = $depthByFragment[$spreadName] ?? null;
+                if (
+                    $spreadFragmentDepth === null
+                    && isset($this->spreadDepths[$spreadName])
+                    && ! isset($onPath[$spreadName])
+                ) {
+                    $onPath[$spreadName] = true;
+                    $frames[]            = [$spreadName, array_keys($this->spreadDepths[$spreadName]), 0, $this->fragmentDepths[$spreadName] ?? 0];
+                    continue;
+                }
+
+                if (isset($onPath[$spreadName]) && $cyclicDefinition === null) {
+                    $cyclicDefinition = $name;
+                }
+
+                if ($spreadFragmentDepth === null) {
+                    $spreadFragmentDepth = $this->fragmentDepths[$spreadName] ?? 0;
+                }
+                $depthThroughSpread = $this->spreadDepths[$name][$spreadName] + $spreadFragmentDepth;
+                if ($depthThroughSpread > $this->recursionLimit) {
+                    throw new SyntaxError($this->lexer->source, $this->firstSpreadPositions[$name], sprintf('Recursion depth limit of %d exceeded', $this->recursionLimit));
+                }
+
+                $frames[$top] = [$name, $spreadNames, $spreadIndex + 1, max($depth, $depthThroughSpread)];
+            }
+        }
+
+        if ($cyclicDefinition === null) {
+            return;
+        }
+
+        $depthOfAnyPathWithoutRepeatedFragment = $this->fragmentDepths === []
+            ? 0
+            : max($this->fragmentDepths);
+        foreach ($this->spreadDepths as $spreadDepths) {
+            $depthOfAnyPathWithoutRepeatedFragment += max($spreadDepths);
+        }
+
+        if ($depthOfAnyPathWithoutRepeatedFragment > $this->recursionLimit) {
+            throw new SyntaxError($this->lexer->source, $this->firstSpreadPositions[$cyclicDefinition], sprintf('Recursion depth limit of %d exceeded', $this->recursionLimit));
+        }
     }
 
     /**
@@ -583,7 +707,8 @@ class Parser
      */
     private function parseOperationDefinition() : OperationDefinitionNode
     {
-        $start = $this->lexer->token;
+        $start                = $this->lexer->token;
+        $this->definitionName = '';
         if ($this->peek(Token::BRACE_L)) {
             return new OperationDefinitionNode([
                 'operation'           => 'query',
@@ -810,8 +935,18 @@ class Parser
 
         $hasTypeCondition = $this->expectOptionalKeyword('on');
         if (! $hasTypeCondition && $this->peek(Token::NAME)) {
+            $name = $this->parseFragmentName();
+            if ($this->recursionLimit > 0) {
+                if (! isset($this->firstSpreadPositions[$this->definitionName])) {
+                    $this->firstSpreadPositions[$this->definitionName] = $start->start;
+                }
+                if (($this->spreadDepths[$this->definitionName][$name->value] ?? 0) < $this->recursionDepth) {
+                    $this->spreadDepths[$this->definitionName][$name->value] = $this->recursionDepth;
+                }
+            }
+
             return new FragmentSpreadNode([
-                'name'       => $this->parseFragmentName(),
+                'name'       => $name,
                 'directives' => $this->parseDirectives(false),
                 'loc'        => $this->loc($start),
             ]);
@@ -833,7 +968,8 @@ class Parser
         $start = $this->lexer->token;
         $this->expectKeyword('fragment');
 
-        $name = $this->parseFragmentName();
+        $name                 = $this->parseFragmentName();
+        $this->definitionName = $name->value;
 
         // Experimental support for defining variables within fragments changes
         // the grammar of FragmentDefinition:
@@ -845,14 +981,22 @@ class Parser
         $this->expectKeyword('on');
         $typeCondition = $this->parseNamedType();
 
-        return new FragmentDefinitionNode([
+        $directives = $this->parseDirectives(false);
+
+        $this->deepestRecursionDepth = 0;
+        $fragment                    = new FragmentDefinitionNode([
             'name'                => $name,
             'variableDefinitions' => $variableDefinitions,
             'typeCondition'       => $typeCondition,
-            'directives'          => $this->parseDirectives(false),
+            'directives'          => $directives,
             'selectionSet'        => $this->parseSelectionSet(),
             'loc'                 => $this->loc($start),
         ]);
+        if ($this->recursionLimit > 0) {
+            $this->fragmentDepths[$name->value] = $this->deepestRecursionDepth;
+        }
+
+        return $fragment;
     }
 
     /**

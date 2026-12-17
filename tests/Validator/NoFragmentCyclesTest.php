@@ -366,7 +366,8 @@ class NoFragmentCyclesTest extends ValidatorTestCase
 
         $this->expectPassesRule(
             new NoFragmentCycles(),
-            implode(' ', $fragments) . ' fragment P30000 on Dog { name } { dog { ...P0 } }'
+            implode(' ', $fragments) . ' fragment P30000 on Dog { name } { dog { ...P0 } }',
+            ['recursionLimit' => 0]
         );
     }
 
@@ -396,7 +397,7 @@ class NoFragmentCyclesTest extends ValidatorTestCase
 
         $errors = DocumentValidator::validate(
             self::getTestSchema(),
-            Parser::parse(implode(' ', $fragments) . ' fragment P10000 on Dog { name }'),
+            Parser::parse(implode(' ', $fragments) . ' fragment P10000 on Dog { name }', ['recursionLimit' => 0]),
             [new NoFragmentCycles()]
         );
 
