@@ -427,4 +427,23 @@ class NoUndefinedVariablesTest extends ValidatorTestCase
             ]
         );
     }
+
+    public function testKeepsOperationVariablesSeparateAcrossSharedFragments() : void
+    {
+        $this->expectPassesRule(
+            new NoUndefinedVariables(),
+            '
+      query Foo($a: String, $b: String) {
+        field(b: $b)
+        ...FragA
+      }
+      query Bar($a: String) {
+        ...FragA
+      }
+      fragment FragA on Type {
+        field(a: $a)
+      }
+        '
+        );
+    }
 }

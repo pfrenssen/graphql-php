@@ -69,17 +69,21 @@ use function sprintf;
  *
  * Optionally a custom TypeInfo instance may be provided. If not provided, one
  * will be created from the provided schema.
- * Do not reuse a TypeInfo after validation aborted at the error limit.
+ * Do not reuse a TypeInfo after validation aborted.
  *
- * Options:
+ * Validation options:
  *
  * - **maxErrors**:
  *   Validation aborts with an additional error once it finds more errors than this.
  *   Defaults to 100.
+ * - **maxFragmentWork**:
+ *   Validation aborts with the error `Fragment work limit reached. Validation aborted.` once its rules walk more fragments, fragment spreads and variable usages than this while following fragments.
+ *   Defaults to 50000.
  */
 class DocumentValidator
 {
-    public const DEFAULT_MAX_ERRORS = 100;
+    public const DEFAULT_MAX_ERRORS        = 100;
+    public const DEFAULT_MAX_FRAGMENT_WORK = 50000;
 
     /** @var ValidationRule[] */
     private static $rules = [];
@@ -100,7 +104,7 @@ class DocumentValidator
      * Primary method for query validation. See class description for details.
      *
      * @param ValidationRule[]|null $rules
-     * @param array{maxErrors?: int} $options
+     * @param array{maxErrors?: int, maxFragmentWork?: int} $options
      *
      * @return Error[]
      *
@@ -221,8 +225,8 @@ class DocumentValidator
      * This uses a specialized visitor which runs multiple visitors in parallel,
      * while maintaining the visitor skip and break API.
      *
-     * @param ValidationRule[]       $rules
-     * @param array{maxErrors?: int} $options Validation options, see the class description.
+     * @param ValidationRule[]                              $rules
+     * @param array{maxErrors?: int, maxFragmentWork?: int} $options Validation options, see the class description.
      *
      * @return Error[]
      */

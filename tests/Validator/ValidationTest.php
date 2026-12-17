@@ -5,17 +5,29 @@ declare(strict_types=1);
 namespace GraphQL\Tests\Validator;
 
 use GraphQL\Error\Error;
+use GraphQL\Language\AST\NodeKind;
+use GraphQL\Language\AST\OperationDefinitionNode;
 use GraphQL\Language\Parser;
+use GraphQL\Utils\BuildSchema;
 use GraphQL\Validator\DocumentValidator;
 use GraphQL\Validator\Rules\CustomValidationRule;
+use GraphQL\Validator\Rules\NoUndefinedVariables;
+use GraphQL\Validator\Rules\NoUnusedFragments;
+use GraphQL\Validator\Rules\NoUnusedVariables;
+use GraphQL\Validator\Rules\ValidationRule;
+use GraphQL\Validator\Rules\VariablesInAllowedPosition;
 use GraphQL\Validator\ValidationAborted;
 use GraphQL\Validator\ValidationContext;
 use function array_map;
 use function implode;
 use function range;
+use function sprintf;
+use function str_repeat;
 
 class ValidationTest extends ValidatorTestCase
 {
+    private const FRAGMENT_CHAIN_LENGTH = 300;
+
     // Validate: Supports full validation
 
     /**
@@ -184,5 +196,115 @@ class ValidationTest extends ValidatorTestCase
 
         self::assertCount(101, $errors);
         self::assertSame('Too many validation errors, error limit reached. Validation aborted.', $errors[100]->getMessage());
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-8vf2-xc29-jgjh
+     */
+    public function testSharesFragmentClosureOfOperationsSpreadingSameFragments() : void
+    {
+        self::assertSame([], self::validateOperationsSpreadingFragmentChain('s'));
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-8vf2-xc29-jgjh
+     */
+    public function testAbortsVariableUsagesOfOperationsSpreadingFragmentChain() : void
+    {
+        self::assertSame(
+            ['Fragment work limit reached. Validation aborted.'],
+            self::validateOperationsSpreadingFragmentChain('s(a: $v)')
+        );
+    }
+
+    public function testRaisesFragmentWorkLimitWithMaxFragmentWork() : void
+    {
+        $operations = str_repeat('query ($v: Int) { s(a: $v) ...F1 } ', self::FRAGMENT_CHAIN_LENGTH);
+
+        $errors = DocumentValidator::validate(
+            BuildSchema::build('type Query { s(a: Int): String }'),
+            Parser::parse($operations . self::fragmentChain('s(a: $v)')),
+            [new NoUnusedVariables()],
+            null,
+            ['maxFragmentWork' => 200000]
+        );
+
+        self::assertSame([], $errors);
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-8vf2-xc29-jgjh
+     */
+    public function testSpendsFragmentWorkOnCachedFragmentClosureLookups() : void
+    {
+        $lookupPerOperationRule = new class extends ValidationRule
+        {
+            public function getVisitor(ValidationContext $context)
+            {
+                return [
+                    NodeKind::OPERATION_DEFINITION => static function (OperationDefinitionNode $operation) use ($context) : void {
+                        $context->getRecursivelyReferencedFragments($operation);
+                    },
+                ];
+            }
+        };
+        $operations             = str_repeat('{ ...F1 } ', self::FRAGMENT_CHAIN_LENGTH);
+
+        $errors = DocumentValidator::validate(
+            BuildSchema::build('type Query { s(a: Int): String }'),
+            Parser::parse($operations . self::fragmentChain('s')),
+            [$lookupPerOperationRule]
+        );
+
+        self::assertSame(
+            ['Fragment work limit reached. Validation aborted.'],
+            array_map(static function (Error $error) : string {
+                return $error->getMessage();
+            }, $errors)
+        );
+    }
+
+    public function testPassesWhenFragmentWorkEqualsMaxFragmentWork() : void
+    {
+        $errors = DocumentValidator::validate(
+            BuildSchema::build('type Query { s: String }'),
+            Parser::parse('{ ...F } fragment F on Query { s }'),
+            [new NoUnusedFragments()],
+            null,
+            ['maxFragmentWork' => 2]
+        );
+
+        self::assertSame([], $errors);
+    }
+
+    /**
+     * @return string[]
+     */
+    private static function validateOperationsSpreadingFragmentChain(string $selection) : array
+    {
+        $operations = str_repeat('query ($v: Int) { s(a: $v) ...F1 } ', self::FRAGMENT_CHAIN_LENGTH);
+
+        $errors = DocumentValidator::validate(
+            BuildSchema::build('type Query { s(a: Int): String }'),
+            Parser::parse($operations . self::fragmentChain($selection)),
+            [new NoUnusedFragments(), new NoUnusedVariables(), new NoUndefinedVariables(), new VariablesInAllowedPosition()]
+        );
+
+        return array_map(static function (Error $error) : string {
+            return $error->getMessage();
+        }, $errors);
+    }
+
+    private static function fragmentChain(string $selection) : string
+    {
+        $fragments = array_map(
+            static function (int $i) use ($selection) : string {
+                return sprintf('fragment F%d on Query { %s ...F%d }', $i, $selection, $i + 1);
+            },
+            range(1, self::FRAGMENT_CHAIN_LENGTH - 1)
+        );
+        $last      = self::FRAGMENT_CHAIN_LENGTH;
+
+        return implode(' ', $fragments) . sprintf(' fragment F%d on Query { %s }', $last, $selection);
     }
 }
