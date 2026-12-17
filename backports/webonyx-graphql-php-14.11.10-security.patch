@@ -1,0 +1,2877 @@
+diff --git a/src/Error/FormattedError.php b/src/Error/FormattedError.php
+index 4748b69f..9ace7ca8 100644
+--- a/src/Error/FormattedError.php
++++ b/src/Error/FormattedError.php
+@@ -29,7 +29,6 @@ use function is_object;
+ use function is_scalar;
+ use function is_string;
+ use function mb_strlen;
+-use function preg_split;
+ use function sprintf;
+ use function str_repeat;
+ use function strlen;
+@@ -111,21 +110,31 @@ class FormattedError
+         $lineNum       = (string) $contextLine;
+         $nextLineNum   = (string) ($contextLine + 1);
+         $padLen        = strlen($nextLineNum);
+-        $lines         = preg_split('/\r\n|[\n\r]/', $source->body);
+ 
+-        $lines[0] = self::whitespace($source->locationOffset->column - 1) . $lines[0];
++        $previousLineText = $line >= 2 ? self::lineText($source, $line - 1) : null;
++        $lineText         = self::lineText($source, $line) ?? '';
++        $nextLineText     = self::lineText($source, $line + 1);
+ 
+         $outputLines = [
+             sprintf('%s (%s:%s)', $source->name, $contextLine, $contextColumn),
+-            $line >= 2 ? (self::lpad($padLen, $prevLineNum) . ': ' . $lines[$line - 2]) : null,
+-            self::lpad($padLen, $lineNum) . ': ' . $lines[$line - 1],
++            $previousLineText !== null ? (self::lpad($padLen, $prevLineNum) . ': ' . $previousLineText) : null,
++            self::lpad($padLen, $lineNum) . ': ' . $lineText,
+             self::whitespace(2 + $padLen + $contextColumn - 1) . '^',
+-            $line < count($lines) ? self::lpad($padLen, $nextLineNum) . ': ' . $lines[$line] : null,
++            $nextLineText !== null ? self::lpad($padLen, $nextLineNum) . ': ' . $nextLineText : null,
+         ];
+ 
+         return implode("\n", array_filter($outputLines));
+     }
+ 
++    private static function lineText(Source $source, int $line) : ?string
++    {
++        $text = $source->getLine($line);
++
++        return $line === 1 && $text !== null
++            ? self::whitespace($source->locationOffset->column - 1) . $text
++            : $text;
++    }
++
+     /**
+      * @return int
+      */
+diff --git a/src/Executor/Values.php b/src/Executor/Values.php
+index 3e6168a5..4698637b 100644
+--- a/src/Executor/Values.php
++++ b/src/Executor/Values.php
+@@ -44,26 +44,45 @@ use stdClass;
+ use Throwable;
+ use function array_key_exists;
+ use function array_map;
++use function array_slice;
+ use function count;
++use function max;
++use function mb_strimwidth;
++use function min;
+ use function sprintf;
++use const PHP_INT_MAX;
+ 
+ class Values
+ {
++    public const DEFAULT_MAX_ERRORS = 50;
++
++    private const MAX_INVALID_VALUE_WIDTH = 1000;
++
+     /**
+      * Prepares an object map of variables of the correct type based on the provided
+      * variable definitions and arbitrary input. If the input cannot be coerced
+-     * to match the variable definitions, a Error will be thrown.
++     * to match the variable definitions, the errors are returned in place of the values.
++     * Coercion aborts after $maxErrors errors and appends an error saying so.
+      *
+      * @param VariableDefinitionNode[] $varDefNodes
+      * @param mixed[]                  $inputs
+      *
+      * @return mixed[]
+      */
+-    public static function getVariableValues(Schema $schema, $varDefNodes, array $inputs)
+-    {
++    public static function getVariableValues(
++        Schema $schema,
++        $varDefNodes,
++        array $inputs,
++        int $maxErrors = self::DEFAULT_MAX_ERRORS
++    ) {
++        $errorLimit    = max($maxErrors, 0);
+         $errors        = [];
+         $coercedValues = [];
+         foreach ($varDefNodes as $varDefNode) {
++            if (count($errors) > $errorLimit) {
++                break;
++            }
++
+             $varName = $varDefNode->variable->name->value;
+             /** @var InputType|Type $varType */
+             $varType = TypeInfo::typeFromAST($schema, $varDefNode->type);
+@@ -108,17 +127,30 @@ class Values
+                     } else {
+                         // Otherwise, a non-null value was provided, coerce it to the expected
+                         // type or report an error if coercion fails.
+-                        $coerced = Value::coerceValue($value, $varType, $varDefNode);
++                        $errorsUntilAbort = min($errorLimit - count($errors), PHP_INT_MAX - 1) + 1;
++                        $coerced          = Value::coerceValue($value, $varType, $varDefNode, null, $errorsUntilAbort);
+                         /** @var Error[] $coercionErrors */
+                         $coercionErrors = $coerced['errors'];
+                         if (count($coercionErrors ?? []) > 0) {
++                            $invalidValue   = mb_strimwidth(
++                                Utils::printSafeJson($value),
++                                0,
++                                self::MAX_INVALID_VALUE_WIDTH,
++                                '...',
++                                'UTF-8'
++                            );
+                             $messagePrelude = sprintf(
+                                 'Variable "$%s" got invalid value %s; ',
+                                 $varName,
+-                                Utils::printSafeJson($value)
++                                $invalidValue
+                             );
+ 
+                             foreach ($coercionErrors as $error) {
++                                if (count($errors) === $errorLimit) {
++                                    $errors[] = self::tooManyErrors();
++                                    break;
++                                }
++
+                                 $errors[] = new Error(
+                                     $messagePrelude . $error->getMessage(),
+                                     $error->getNodes(),
+@@ -137,6 +169,11 @@ class Values
+             }
+         }
+ 
++        if (count($errors) > $errorLimit) {
++            $errors   = array_slice($errors, 0, $errorLimit);
++            $errors[] = self::tooManyErrors();
++        }
++
+         if (count($errors) > 0) {
+             return [$errors, null];
+         }
+@@ -144,6 +181,11 @@ class Values
+         return [null, $coercedValues];
+     }
+ 
++    private static function tooManyErrors() : Error
++    {
++        return new Error('Too many errors processing variables, error limit reached. Execution aborted.');
++    }
++
+     /**
+      * Prepares an object map of argument values given a directive definition
+      * and a AST node which may contain directives. Optionally also accepts a map
+diff --git a/src/Language/LocationCheckpoint.php b/src/Language/LocationCheckpoint.php
+new file mode 100644
+index 00000000..d7f7159c
+--- /dev/null
++++ b/src/Language/LocationCheckpoint.php
+@@ -0,0 +1,32 @@
++<?php
++
++declare(strict_types=1);
++
++namespace GraphQL\Language;
++
++/**
++ * Location state of a Source at a character position, so that locating a later position
++ * does not rescan the body from the start.
++ */
++class LocationCheckpoint
++{
++    /** @var int Character position in the body. */
++    public $position;
++
++    /** @var int 1-indexed line of the position. */
++    public $line;
++
++    /** @var int Character position of the start of that line. */
++    public $lineStartPosition;
++
++    /** @var int Byte offset in the scanned body of the position. */
++    public $byteOffset;
++
++    public function __construct(int $position, int $line, int $lineStartPosition, int $byteOffset)
++    {
++        $this->position          = $position;
++        $this->line              = $line;
++        $this->lineStartPosition = $lineStartPosition;
++        $this->byteOffset        = $byteOffset;
++    }
++}
+diff --git a/src/Language/Parser.php b/src/Language/Parser.php
+index 9c0f460b..4e6659d2 100644
+--- a/src/Language/Parser.php
++++ b/src/Language/Parser.php
+@@ -135,6 +135,9 @@ use function sprintf;
+  */
+ class Parser
+ {
++    /** @api */
++    public const DEFAULT_RECURSION_LIMIT = 256;
++
+     /**
+      * Given a GraphQL source, parses it into a `GraphQL\Language\AST\DocumentNode`.
+      * Throws `GraphQL\Error\SyntaxError` if a syntax error is encountered.
+@@ -176,6 +179,14 @@ class Parser
+      *   Note: this feature is experimental and may change or be removed in the
+      *   future.)
+      *
++     * recursionLimit: int,
++     *   Limits the depth of recursion during parsing to prevent stack overflows
++     *   from deeply nested queries. The counter is shared across
++     *   `parseSelectionSet`, `parseValueLiteral` and `parseTypeReference`.
++     *   A fragment spread counts like a field whose selection set is the
++     *   selection set of the fragment.
++     *   Defaults to 256. Set to 0 to disable the limit.
++     *
+      * @param Source|string $source
+      * @param bool[]        $options
+      *
+@@ -301,6 +312,47 @@ class Parser
+     /** @var Lexer */
+     private $lexer;
+ 
++    /** @var int */
++    private $recursionDepth = 0;
++
++    /** @var int */
++    private $recursionLimit;
++
++    /**
++     * Fragment name of the definition being parsed, empty for operations.
++     *
++     * @var string
++     */
++    private $definitionName = '';
++
++    /**
++     * Deepest recursion depth reached within the selection set of the fragment definition being parsed.
++     *
++     * @var int
++     */
++    private $deepestRecursionDepth = 0;
++
++    /**
++     * Deepest recursion depth within each fragment definition by fragment name.
++     *
++     * @var array<string, int>
++     */
++    private $fragmentDepths = [];
++
++    /**
++     * Deepest recursion depth of a spread, keyed by definition name, then by spread fragment name.
++     *
++     * @var array<string, array<string, int>>
++     */
++    private $spreadDepths = [];
++
++    /**
++     * Position of the first fragment spread by definition name.
++     *
++     * @var array<string, int>
++     */
++    private $firstSpreadPositions = [];
++
+     /**
+      * @param Source|string $source
+      * @param bool[]        $options
+@@ -309,6 +361,7 @@ class Parser
+     {
+         $sourceObj   = $source instanceof Source ? $source : new Source($source);
+         $this->lexer = new Lexer($sourceObj, $options);
++        $this->recursionLimit = (int) ($options['recursionLimit'] ?? self::DEFAULT_RECURSION_LIMIT);
+     }
+ 
+     /**
+@@ -324,6 +377,23 @@ class Parser
+         return null;
+     }
+ 
++    /**
++     * @throws SyntaxError
++     */
++    private function increaseRecursionDepth() : void
++    {
++        if ($this->recursionLimit > 0 && $this->recursionDepth >= $this->recursionLimit) {
++            throw new SyntaxError($this->lexer->source, $this->lexer->token->start, sprintf('Recursion depth limit of %d exceeded', $this->recursionLimit));
++        }
++
++        ++$this->recursionDepth;
++        if ($this->recursionDepth <= $this->deepestRecursionDepth) {
++            return;
++        }
++
++        $this->deepestRecursionDepth = $this->recursionDepth;
++    }
++
+     /**
+      * Determines if the next token is of a given kind
+      */
+@@ -477,7 +547,7 @@ class Parser
+     {
+         $start = $this->lexer->token;
+ 
+-        return new DocumentNode([
++        $document = new DocumentNode([
+             'definitions' => $this->many(
+                 Token::SOF,
+                 function () {
+@@ -487,6 +557,88 @@ class Parser
+             ),
+             'loc'         => $this->loc($start),
+         ]);
++
++        if ($this->recursionLimit > 0) {
++            $this->enforceRecursionLimitThroughFragmentSpreads();
++        }
++
++        return $document;
++    }
++
++    /**
++     * Enforces the recursion limit through fragment spreads, counting each like a field whose selection set is the selection set of the fragment.
++     *
++     * @throws SyntaxError
++     */
++    private function enforceRecursionLimitThroughFragmentSpreads() : void
++    {
++        /** @var array<string, int> $depthByFragment */
++        $depthByFragment  = [];
++        $onPath           = [];
++        $cyclicDefinition = null;
++        foreach ($this->spreadDepths as $root => $rootSpreadDepths) {
++            // Array keys that look like integers are cast to int.
++            $root = (string) $root;
++            if (isset($depthByFragment[$root])) {
++                continue;
++            }
++
++            $frames        = [[$root, array_keys($rootSpreadDepths), 0, $this->fragmentDepths[$root] ?? 0]];
++            $onPath[$root] = true;
++            while ($frames !== []) {
++                $top = count($frames) - 1;
++                [$name, $spreadNames, $spreadIndex, $depth] = $frames[$top];
++
++                $spreadName = $spreadNames[$spreadIndex] ?? null;
++                if ($spreadName === null) {
++                    array_pop($frames);
++                    unset($onPath[$name]);
++                    $depthByFragment[$name] = $depth;
++                    continue;
++                }
++
++                $spreadName          = (string) $spreadName;
++                $spreadFragmentDepth = $depthByFragment[$spreadName] ?? null;
++                if (
++                    $spreadFragmentDepth === null
++                    && isset($this->spreadDepths[$spreadName])
++                    && ! isset($onPath[$spreadName])
++                ) {
++                    $onPath[$spreadName] = true;
++                    $frames[]            = [$spreadName, array_keys($this->spreadDepths[$spreadName]), 0, $this->fragmentDepths[$spreadName] ?? 0];
++                    continue;
++                }
++
++                if (isset($onPath[$spreadName]) && $cyclicDefinition === null) {
++                    $cyclicDefinition = $name;
++                }
++
++                if ($spreadFragmentDepth === null) {
++                    $spreadFragmentDepth = $this->fragmentDepths[$spreadName] ?? 0;
++                }
++                $depthThroughSpread = $this->spreadDepths[$name][$spreadName] + $spreadFragmentDepth;
++                if ($depthThroughSpread > $this->recursionLimit) {
++                    throw new SyntaxError($this->lexer->source, $this->firstSpreadPositions[$name], sprintf('Recursion depth limit of %d exceeded', $this->recursionLimit));
++                }
++
++                $frames[$top] = [$name, $spreadNames, $spreadIndex + 1, max($depth, $depthThroughSpread)];
++            }
++        }
++
++        if ($cyclicDefinition === null) {
++            return;
++        }
++
++        $depthOfAnyPathWithoutRepeatedFragment = $this->fragmentDepths === []
++            ? 0
++            : max($this->fragmentDepths);
++        foreach ($this->spreadDepths as $spreadDepths) {
++            $depthOfAnyPathWithoutRepeatedFragment += max($spreadDepths);
++        }
++
++        if ($depthOfAnyPathWithoutRepeatedFragment > $this->recursionLimit) {
++            throw new SyntaxError($this->lexer->source, $this->firstSpreadPositions[$cyclicDefinition], sprintf('Recursion depth limit of %d exceeded', $this->recursionLimit));
++        }
+     }
+ 
+     /**
+@@ -555,7 +707,8 @@ class Parser
+      */
+     private function parseOperationDefinition() : OperationDefinitionNode
+     {
+-        $start = $this->lexer->token;
++        $start                = $this->lexer->token;
++        $this->definitionName = '';
+         if ($this->peek(Token::BRACE_L)) {
+             return new OperationDefinitionNode([
+                 'operation'           => 'query',
+@@ -653,20 +806,26 @@ class Parser
+ 
+     private function parseSelectionSet() : SelectionSetNode
+     {
+-        $start = $this->lexer->token;
+-
+-        return new SelectionSetNode(
+-            [
+-                'selections' => $this->many(
+-                    Token::BRACE_L,
+-                    function () : SelectionNode {
+-                        return $this->parseSelection();
+-                    },
+-                    Token::BRACE_R
+-                ),
+-                'loc'        => $this->loc($start),
+-            ]
+-        );
++        $this->increaseRecursionDepth();
++
++        try {
++            $start = $this->lexer->token;
++
++            return new SelectionSetNode(
++                [
++                    'selections' => $this->many(
++                        Token::BRACE_L,
++                        function () : SelectionNode {
++                            return $this->parseSelection();
++                        },
++                        Token::BRACE_R
++                    ),
++                    'loc'        => $this->loc($start),
++                ]
++            );
++        } finally {
++            --$this->recursionDepth;
++        }
+     }
+ 
+     /**
+@@ -776,8 +935,18 @@ class Parser
+ 
+         $hasTypeCondition = $this->expectOptionalKeyword('on');
+         if (! $hasTypeCondition && $this->peek(Token::NAME)) {
++            $name = $this->parseFragmentName();
++            if ($this->recursionLimit > 0) {
++                if (! isset($this->firstSpreadPositions[$this->definitionName])) {
++                    $this->firstSpreadPositions[$this->definitionName] = $start->start;
++                }
++                if (($this->spreadDepths[$this->definitionName][$name->value] ?? 0) < $this->recursionDepth) {
++                    $this->spreadDepths[$this->definitionName][$name->value] = $this->recursionDepth;
++                }
++            }
++
+             return new FragmentSpreadNode([
+-                'name'       => $this->parseFragmentName(),
++                'name'       => $name,
+                 'directives' => $this->parseDirectives(false),
+                 'loc'        => $this->loc($start),
+             ]);
+@@ -799,7 +968,8 @@ class Parser
+         $start = $this->lexer->token;
+         $this->expectKeyword('fragment');
+ 
+-        $name = $this->parseFragmentName();
++        $name                 = $this->parseFragmentName();
++        $this->definitionName = $name->value;
+ 
+         // Experimental support for defining variables within fragments changes
+         // the grammar of FragmentDefinition:
+@@ -811,14 +981,22 @@ class Parser
+         $this->expectKeyword('on');
+         $typeCondition = $this->parseNamedType();
+ 
+-        return new FragmentDefinitionNode([
++        $directives = $this->parseDirectives(false);
++
++        $this->deepestRecursionDepth = 0;
++        $fragment                    = new FragmentDefinitionNode([
+             'name'                => $name,
+             'variableDefinitions' => $variableDefinitions,
+             'typeCondition'       => $typeCondition,
+-            'directives'          => $this->parseDirectives(false),
++            'directives'          => $directives,
+             'selectionSet'        => $this->parseSelectionSet(),
+             'loc'                 => $this->loc($start),
+         ]);
++        if ($this->recursionLimit > 0) {
++            $this->fragmentDepths[$name->value] = $this->deepestRecursionDepth;
++        }
++
++        return $fragment;
+     }
+ 
+     /**
+@@ -859,62 +1037,68 @@ class Parser
+      */
+     private function parseValueLiteral(bool $isConst) : ValueNode
+     {
+-        $token = $this->lexer->token;
+-        switch ($token->kind) {
+-            case Token::BRACKET_L:
+-                return $this->parseArray($isConst);
+-            case Token::BRACE_L:
+-                return $this->parseObject($isConst);
+-            case Token::INT:
+-                $this->lexer->advance();
+-
+-                return new IntValueNode([
+-                    'value' => $token->value,
+-                    'loc'   => $this->loc($token),
+-                ]);
+-            case Token::FLOAT:
+-                $this->lexer->advance();
++        $this->increaseRecursionDepth();
+ 
+-                return new FloatValueNode([
+-                    'value' => $token->value,
+-                    'loc'   => $this->loc($token),
+-                ]);
+-            case Token::STRING:
+-            case Token::BLOCK_STRING:
+-                return $this->parseStringLiteral();
+-            case Token::NAME:
+-                if ($token->value === 'true' || $token->value === 'false') {
++        try {
++            $token = $this->lexer->token;
++            switch ($token->kind) {
++                case Token::BRACKET_L:
++                    return $this->parseArray($isConst);
++                case Token::BRACE_L:
++                    return $this->parseObject($isConst);
++                case Token::INT:
+                     $this->lexer->advance();
+ 
+-                    return new BooleanValueNode([
+-                        'value' => $token->value === 'true',
++                    return new IntValueNode([
++                        'value' => $token->value,
+                         'loc'   => $this->loc($token),
+                     ]);
+-                }
+-
+-                if ($token->value === 'null') {
+-                    $this->lexer->advance();
+-
+-                    return new NullValueNode([
+-                        'loc' => $this->loc($token),
+-                    ]);
+-                } else {
++                case Token::FLOAT:
+                     $this->lexer->advance();
+ 
+-                    return new EnumValueNode([
++                    return new FloatValueNode([
+                         'value' => $token->value,
+                         'loc'   => $this->loc($token),
+                     ]);
+-                }
+-                break;
+-
+-            case Token::DOLLAR:
+-                if (! $isConst) {
+-                    return $this->parseVariable();
+-                }
+-                break;
++                case Token::STRING:
++                case Token::BLOCK_STRING:
++                    return $this->parseStringLiteral();
++                case Token::NAME:
++                    if ($token->value === 'true' || $token->value === 'false') {
++                        $this->lexer->advance();
++
++                        return new BooleanValueNode([
++                            'value' => $token->value === 'true',
++                            'loc'   => $this->loc($token),
++                        ]);
++                    }
++
++                    if ($token->value === 'null') {
++                        $this->lexer->advance();
++
++                        return new NullValueNode([
++                            'loc' => $this->loc($token),
++                        ]);
++                    } else {
++                        $this->lexer->advance();
++
++                        return new EnumValueNode([
++                            'value' => $token->value,
++                            'loc'   => $this->loc($token),
++                        ]);
++                    }
++                    break;
++
++                case Token::DOLLAR:
++                    if (! $isConst) {
++                        return $this->parseVariable();
++                    }
++                    break;
++            }
++            throw $this->unexpected();
++        } finally {
++            --$this->recursionDepth;
+         }
+-        throw $this->unexpected();
+     }
+ 
+     private function parseStringLiteral() : StringValueNode
+@@ -1036,26 +1220,32 @@ class Parser
+      */
+     private function parseTypeReference() : TypeNode
+     {
+-        $start = $this->lexer->token;
++        $this->increaseRecursionDepth();
+ 
+-        if ($this->skip(Token::BRACKET_L)) {
+-            $type = $this->parseTypeReference();
+-            $this->expect(Token::BRACKET_R);
+-            $type = new ListTypeNode([
+-                'type' => $type,
+-                'loc'  => $this->loc($start),
+-            ]);
+-        } else {
+-            $type = $this->parseNamedType();
+-        }
+-        if ($this->skip(Token::BANG)) {
+-            return new NonNullTypeNode([
+-                'type' => $type,
+-                'loc'  => $this->loc($start),
+-            ]);
+-        }
++        try {
++            $start = $this->lexer->token;
+ 
+-        return $type;
++            if ($this->skip(Token::BRACKET_L)) {
++                $type = $this->parseTypeReference();
++                $this->expect(Token::BRACKET_R);
++                $type = new ListTypeNode([
++                    'type' => $type,
++                    'loc'  => $this->loc($start),
++                ]);
++            } else {
++                $type = $this->parseNamedType();
++            }
++            if ($this->skip(Token::BANG)) {
++                return new NonNullTypeNode([
++                    'type' => $type,
++                    'loc'  => $this->loc($start),
++                ]);
++            }
++
++            return $type;
++        } finally {
++            --$this->recursionDepth;
++        }
+     }
+ 
+     private function parseNamedType() : NamedTypeNode
+diff --git a/src/Language/Source.php b/src/Language/Source.php
+index bd879407..a6ddc4c4 100644
+--- a/src/Language/Source.php
++++ b/src/Language/Source.php
+@@ -5,11 +5,23 @@ declare(strict_types=1);
+ namespace GraphQL\Language;
+ 
+ use GraphQL\Utils\Utils;
++use function count;
++use function end;
++use function intdiv;
+ use function is_string;
+-use function json_decode;
++use function mb_check_encoding;
++use function mb_convert_encoding;
+ use function mb_strlen;
++use function mb_substitute_character;
+ use function mb_substr;
+-use function preg_match_all;
++use function max;
++use function min;
++use function preg_match;
++use function strcspn;
++use function strlen;
++use function strrev;
++use function substr;
++use function substr_count;
+ use const PREG_OFFSET_CAPTURE;
+ 
+ class Source
+@@ -26,6 +38,24 @@ class Source
+     /** @var SourceLocation */
+     public $locationOffset;
+ 
++    protected const LOCATION_CHECKPOINT_INTERVAL = 1024;
++
++    protected const MAX_UTF8_BYTES_PER_CHARACTER = 4;
++
++    protected const LINE_TERMINATOR_PATTERN = '/\r\n|[\n\r]/';
++
++    /** @var string|null */
++    protected $checkpointedBody;
++
++    /** @var string|null */
++    protected $scrubbedInvalidBody;
++
++    /** @var int */
++    protected $scannedLength = 0;
++
++    /** @var non-empty-array<int, LocationCheckpoint> */
++    protected $locationCheckpoints;
++
+     /**
+      * A representation of source input to GraphQL.
+      * `name` and `locationOffset` are optional. They are useful for clients who
+@@ -60,26 +90,131 @@ class Source
+     }
+ 
+     /**
++     * Only CR, LF and CRLF end a line.
++     *
+      * @param int $position
+      *
+      * @return SourceLocation
+      */
+     public function getLocation($position)
+     {
+-        $line   = 1;
+-        $column = $position + 1;
++        $this->syncLocationStateWithBody();
++
++        $positionInBody  = max(0, min($position, $this->scannedLength));
++        $checkpointIndex = intdiv($positionInBody, self::LOCATION_CHECKPOINT_INTERVAL);
++        while (count($this->locationCheckpoints) <= $checkpointIndex) {
++            $this->appendLocationCheckpoint();
++        }
++
++        $checkpoint = $this->locationCheckpoints[$checkpointIndex];
++        $location   = $this->advanceLocation($checkpoint, $positionInBody - $checkpoint->position);
++
++        return new SourceLocation($location->line, $position - $location->lineStartPosition + 1);
++    }
++
++    /**
++     * Returns the text of the given 1-indexed line without its terminator, or null past the last line.
++     */
++    public function getLine(int $line) : ?string
++    {
++        if ($line < 1) {
++            return null;
++        }
++
++        $this->syncLocationStateWithBody();
++
++        $lastCheckpoint = end($this->locationCheckpoints);
++        while ($lastCheckpoint->line < $line && $lastCheckpoint->position < $this->scannedLength) {
++            $this->appendLocationCheckpoint();
++            $lastCheckpoint = end($this->locationCheckpoints);
++        }
++
++        $low  = 0;
++        $high = count($this->locationCheckpoints) - 1;
++        while ($low < $high) {
++            $middle = intdiv($low + $high + 1, 2);
++            if ($this->locationCheckpoints[$middle]->line < $line) {
++                $low = $middle;
++            } else {
++                $high = $middle - 1;
++            }
++        }
++        $checkpoint = $this->locationCheckpoints[$low];
++
++        $currentLine = $checkpoint->line;
++        $lineStart   = $checkpoint->byteOffset;
++
++        while ($currentLine < $line) {
++            if (preg_match(self::LINE_TERMINATOR_PATTERN, $this->scannedBody(), $match, PREG_OFFSET_CAPTURE, $lineStart) !== 1) {
++                return null;
++            }
++            $lineStart = $match[0][1] + strlen($match[0][0]);
++            ++$currentLine;
++        }
++
++        $lineEnd = preg_match(self::LINE_TERMINATOR_PATTERN, $this->scannedBody(), $match, PREG_OFFSET_CAPTURE, $lineStart) === 1
++            ? $match[0][1]
++            : strlen($this->scannedBody());
++
++        return substr($this->scannedBody(), $lineStart, $lineEnd - $lineStart);
++    }
++
++    protected function syncLocationStateWithBody() : void
++    {
++        $bodyChanged            = $this->checkpointedBody !== $this->body;
++        $this->checkpointedBody = $this->body;
++        if (! $bodyChanged) {
++            return;
++        }
++
++        $this->scrubbedInvalidBody = mb_check_encoding($this->body, 'UTF-8')
++            ? null
++            : $this->scrubWithQuestionMarks($this->body);
++        $this->scannedLength       = mb_strlen($this->scannedBody(), 'UTF-8');
++        $this->locationCheckpoints = [new LocationCheckpoint(0, 1, 0, 0)];
++    }
+ 
+-        $utfChars   = json_decode('"\u2028\u2029"');
+-        $lineRegexp = '/\r\n|[\n\r' . $utfChars . ']/su';
+-        $matches    = [];
+-        preg_match_all($lineRegexp, mb_substr($this->body, 0, $position, 'UTF-8'), $matches, PREG_OFFSET_CAPTURE);
++    protected function scannedBody() : string
++    {
++        return $this->scrubbedInvalidBody ?? $this->body;
++    }
++
++    protected function scrubWithQuestionMarks(string $body) : string
++    {
++        $substituteCharacter = mb_substitute_character();
++        mb_substitute_character(0x3F);
++        $scrubbedBody = mb_convert_encoding($body, 'UTF-8', 'UTF-8');
++        mb_substitute_character($substituteCharacter);
++
++        return $scrubbedBody;
++    }
++
++    protected function appendLocationCheckpoint() : void
++    {
++        $lastCheckpoint              = end($this->locationCheckpoints);
++        $this->locationCheckpoints[] = $this->advanceLocation($lastCheckpoint, self::LOCATION_CHECKPOINT_INTERVAL);
++    }
++
++    protected function advanceLocation(LocationCheckpoint $from, int $characterCount) : LocationCheckpoint
++    {
++        $bytesCoveringSegment = substr($this->scannedBody(), $from->byteOffset, self::MAX_UTF8_BYTES_PER_CHARACTER * $characterCount);
++        $segment              = mb_substr($bytesCoveringSegment, 0, $characterCount, 'UTF-8');
++        $segmentEnd           = $from->byteOffset + strlen($segment);
+ 
+-        foreach ($matches[0] as $index => $match) {
+-            $line += 1;
++        $completedSegment = substr($segment, -1) === "\r" && substr($this->scannedBody(), $segmentEnd, 1) === "\n"
++            ? substr($segment, 0, -1)
++            : $segment;
++        $line             = $from->line
++            + substr_count($completedSegment, "\n")
++            + substr_count($completedSegment, "\r")
++            - substr_count($completedSegment, "\r\n");
+ 
+-            $column = $position + 1 - ($match[1] + mb_strlen($match[0], 'UTF-8'));
++        $lineStartPosition = $from->lineStartPosition;
++        $lastLineLength    = strcspn(strrev($completedSegment), "\r\n");
++        if ($lastLineLength < strlen($completedSegment)) {
++            $lineStartPosition = $from->position + mb_strlen(substr($completedSegment, 0, strlen($completedSegment) - $lastLineLength), 'UTF-8');
+         }
+ 
+-        return new SourceLocation($line, $column);
++        return new LocationCheckpoint($from->position + $characterCount, $line, $lineStartPosition, $segmentEnd);
+     }
+ }
+diff --git a/src/Type/Definition/LookAheadCounter.php b/src/Type/Definition/LookAheadCounter.php
+new file mode 100644
+index 00000000..ddf598eb
+--- /dev/null
++++ b/src/Type/Definition/LookAheadCounter.php
+@@ -0,0 +1,56 @@
++<?php
++
++declare(strict_types=1);
++
++namespace GraphQL\Type\Definition;
++
++use GraphQL\Error\Error;
++use function is_array;
++use function is_int;
++use function sprintf;
++
++/**
++ * Counts the fields, fragments and merged keys one look-ahead visits, see ResolveInfo::MAX_LOOK_AHEAD_FIELDS.
++ */
++class LookAheadCounter
++{
++    /** @var int */
++    private $count = 0;
++
++    /**
++     * @throws Error
++     */
++    public function countVisit() : void
++    {
++        ++$this->count;
++        if ($this->count > ResolveInfo::MAX_LOOK_AHEAD_FIELDS) {
++            throw new Error(sprintf('Look-ahead exceeded the maximum number of fields: %d.', ResolveInfo::MAX_LOOK_AHEAD_FIELDS));
++        }
++    }
++
++    /**
++     * Counts every entry of a reused selection, an array with an integer first key as one.
++     * Only argument values have integer keys, GraphQL names are never numeric.
++     *
++     * @param mixed[] $selection
++     *
++     * @throws Error
++     */
++    public function countSelection(array $selection) : void
++    {
++        foreach ($selection as $entry) {
++            $this->countVisit();
++            if (! is_array($entry)) {
++                continue;
++            }
++
++            foreach ($entry as $firstKey => $_) {
++                if (! is_int($firstKey)) {
++                    $this->countSelection($entry);
++                }
++
++                break;
++            }
++        }
++    }
++}
+diff --git a/src/Type/Definition/QueryPlan.php b/src/Type/Definition/QueryPlan.php
+index a4ad1a03..517f7fa1 100644
+--- a/src/Type/Definition/QueryPlan.php
++++ b/src/Type/Definition/QueryPlan.php
+@@ -47,6 +47,16 @@ class QueryPlan
+     /** @var bool */
+     private $groupImplementorFields;
+ 
++    /**
++     * Analyzed selection set of each spread fragment by fragment name, see analyzeSelectionSet().
++     *
++     * @var array<string, mixed[]>
++     */
++    private $analyzedFragments = [];
++
++    /** @var LookAheadCounter */
++    private $counter;
++
+     /**
+      * @param FieldNode[]              $fieldNodes
+      * @param mixed[]                  $variableValues
+@@ -59,6 +69,7 @@ class QueryPlan
+         $this->variableValues         = $variableValues;
+         $this->fragments              = $fragments;
+         $this->groupImplementorFields = in_array('group-implementor-fields', $options, true);
++        $this->counter                = new LookAheadCounter();
+         $this->analyzeQueryPlan($parentType, $fieldNodes);
+     }
+ 
+@@ -160,13 +171,14 @@ class QueryPlan
+      *
+      * @return mixed[]
+      *
+-     * @throws Error
++     * @throws Error when the look-ahead visits more than ResolveInfo::MAX_LOOK_AHEAD_FIELDS fields, fragments and merged keys
+      */
+     private function analyzeSelectionSet(SelectionSetNode $selectionSet, Type $parentType, array &$implementors) : array
+     {
+         $fields       = [];
+         $implementors = [];
+         foreach ($selectionSet->selections as $selectionNode) {
++            $this->counter->countVisit();
+             if ($selectionNode instanceof FieldNode) {
+                 $fieldName = $selectionNode->name->value;
+ 
+@@ -196,8 +208,15 @@ class QueryPlan
+                 if (isset($this->fragments[$spreadName])) {
+                     $fragment  = $this->fragments[$spreadName];
+                     $type      = $this->schema->getType($fragment->typeCondition->name->value);
+-                    $subfields = $this->analyzeSubFields($type, $fragment->selectionSet);
+-                    $fields    = $this->mergeFields($parentType, $type, $fields, $subfields, $implementors);
++                    $subfields = $this->analyzedFragments[$spreadName] ?? null;
++                    if ($subfields === null) {
++                        $subfields                            = $this->analyzeSubFields($type, $fragment->selectionSet);
++                        $this->analyzedFragments[$spreadName] = $subfields;
++                    } else {
++                        $this->counter->countSelection($subfields);
++                    }
++
++                    $fields = $this->mergeFields($parentType, $type, $fields, $subfields, $implementors);
+                 }
+             } elseif ($selectionNode instanceof InlineFragmentNode) {
+                 $type      = $this->schema->getType($selectionNode->typeCondition->name->value);
+@@ -280,6 +299,7 @@ class QueryPlan
+         $merged = $array1;
+ 
+         foreach ($array2 as $key => & $value) {
++            $this->counter->countVisit();
+             if (is_numeric($key)) {
+                 if (! in_array($value, $merged, true)) {
+                     $merged[] = $value;
+diff --git a/src/Type/Definition/ResolveInfo.php b/src/Type/Definition/ResolveInfo.php
+index 6c118c23..699f5943 100644
+--- a/src/Type/Definition/ResolveInfo.php
++++ b/src/Type/Definition/ResolveInfo.php
+@@ -4,6 +4,7 @@ declare(strict_types=1);
+ 
+ namespace GraphQL\Type\Definition;
+ 
++use GraphQL\Error\Error;
+ use GraphQL\Language\AST\FieldNode;
+ use GraphQL\Language\AST\FragmentDefinitionNode;
+ use GraphQL\Language\AST\FragmentSpreadNode;
+@@ -11,7 +12,7 @@ use GraphQL\Language\AST\InlineFragmentNode;
+ use GraphQL\Language\AST\OperationDefinitionNode;
+ use GraphQL\Language\AST\SelectionSetNode;
+ use GraphQL\Type\Schema;
+-use function array_merge_recursive;
++use function is_array;
+ 
+ /**
+  * Structure containing information useful for field resolution process.
+@@ -20,6 +21,11 @@ use function array_merge_recursive;
+  */
+ class ResolveInfo
+ {
++    /**
++     * The most fields, fragments and merged keys a look-ahead visits before it throws an Error.
++     */
++    public const MAX_LOOK_AHEAD_FIELDS = 100000;
++
+     /**
+      * The definition of the field being resolved.
+      *
+@@ -181,11 +187,15 @@ class ResolveInfo
+      *
+      * @return array<string, mixed>
+      *
++     * @throws Error when the look-ahead visits more than self::MAX_LOOK_AHEAD_FIELDS fields, fragments and merged keys
++     *
+      * @api
+      */
+     public function getFieldSelection($depth = 0)
+     {
+-        $fields = [];
++        $fields          = [];
++        $foldedFragments = [];
++        $counter         = new LookAheadCounter();
+ 
+         /** @var FieldNode $fieldNode */
+         foreach ($this->fieldNodes as $fieldNode) {
+@@ -193,9 +203,10 @@ class ResolveInfo
+                 continue;
+             }
+ 
+-            $fields = array_merge_recursive(
++            $this->mergeFieldSelections(
+                 $fields,
+-                $this->foldSelectionSet($fieldNode->selectionSet, $depth)
++                $this->foldSelectionSet($fieldNode->selectionSet, $depth, $foldedFragments, $counter),
++                $counter
+             );
+         }
+ 
+@@ -204,6 +215,8 @@ class ResolveInfo
+ 
+     /**
+      * @param mixed[] $options
++     *
++     * @throws Error when the look-ahead visits more than self::MAX_LOOK_AHEAD_FIELDS fields, fragments and merged keys
+      */
+     public function lookAhead(array $options = []) : QueryPlan
+     {
+@@ -222,34 +235,76 @@ class ResolveInfo
+     }
+ 
+     /**
+-     * @return bool[]
++     * Folds the selections of a fragment once per depth, however often it is spread.
++     *
++     * @param array<string, array<int, array<string, mixed>>> $foldedFragments
++     *
++     * @return array<string, mixed>
++     *
++     * @throws Error
+      */
+-    private function foldSelectionSet(SelectionSetNode $selectionSet, int $descend) : array
++    private function foldSelectionSet(SelectionSetNode $selectionSet, int $descend, array &$foldedFragments, LookAheadCounter $counter) : array
+     {
+         $fields = [];
+         foreach ($selectionSet->selections as $selectionNode) {
++            $counter->countVisit();
+             if ($selectionNode instanceof FieldNode) {
+-                $fields[$selectionNode->name->value] = $descend > 0 && $selectionNode->selectionSet !== null
+-                    ? $this->foldSelectionSet($selectionNode->selectionSet, $descend - 1)
+-                    : true;
++                $this->mergeFieldSelections(
++                    $fields,
++                    [
++                        $selectionNode->name->value => $descend > 0 && $selectionNode->selectionSet !== null
++                            ? $this->foldSelectionSet($selectionNode->selectionSet, $descend - 1, $foldedFragments, $counter)
++                            : true,
++                    ],
++                    $counter
++                );
+             } elseif ($selectionNode instanceof FragmentSpreadNode) {
+                 $spreadName = $selectionNode->name->value;
+-                if (isset($this->fragments[$spreadName])) {
++                if (! isset($this->fragments[$spreadName])) {
++                    continue;
++                }
++
++                $foldedFragment = $foldedFragments[$spreadName][$descend] ?? null;
++                if ($foldedFragment === null) {
+                     /** @var FragmentDefinitionNode $fragment */
+-                    $fragment = $this->fragments[$spreadName];
+-                    $fields   = array_merge_recursive(
+-                        $this->foldSelectionSet($fragment->selectionSet, $descend),
+-                        $fields
+-                    );
++                    $fragment       = $this->fragments[$spreadName];
++                    $foldedFragment = $this->foldSelectionSet($fragment->selectionSet, $descend, $foldedFragments, $counter);
++
++                    $foldedFragments[$spreadName][$descend] = $foldedFragment;
++                } else {
++                    $counter->countSelection($foldedFragment);
+                 }
++
++                $this->mergeFieldSelections($fields, $foldedFragment, $counter);
+             } elseif ($selectionNode instanceof InlineFragmentNode) {
+-                $fields = array_merge_recursive(
+-                    $this->foldSelectionSet($selectionNode->selectionSet, $descend),
+-                    $fields
++                $this->mergeFieldSelections(
++                    $fields,
++                    $this->foldSelectionSet($selectionNode->selectionSet, $descend, $foldedFragments, $counter),
++                    $counter
+                 );
+             }
+         }
+ 
+         return $fields;
+     }
++
++    /**
++     * Merges $additions into $selections, keeping a subtree over a leaf.
++     *
++     * @param array<string, mixed> $selections
++     * @param array<string, mixed> $additions
++     *
++     * @throws Error
++     */
++    private function mergeFieldSelections(array &$selections, array $additions, LookAheadCounter $counter) : void
++    {
++        foreach ($additions as $fieldName => $addition) {
++            $counter->countVisit();
++            if (is_array($addition) && is_array($selections[$fieldName] ?? null)) {
++                $this->mergeFieldSelections($selections[$fieldName], $addition, $counter);
++            } elseif (! is_array($selections[$fieldName] ?? null)) {
++                $selections[$fieldName] = $addition;
++            }
++        }
++    }
+ }
+diff --git a/src/Utils/BlockString.php b/src/Utils/BlockString.php
+index a81760c2..9192b894 100644
+--- a/src/Utils/BlockString.php
++++ b/src/Utils/BlockString.php
+@@ -8,9 +8,10 @@ use function array_pop;
+ use function array_shift;
+ use function count;
+ use function implode;
+-use function mb_strlen;
+-use function mb_substr;
+ use function preg_split;
++use function strlen;
++use function strspn;
++use function substr;
+ use function trim;
+ 
+ class BlockString
+@@ -34,7 +35,7 @@ class BlockString
+             $line   = $lines[$i];
+             $indent = self::leadingWhitespace($line);
+ 
+-            if ($indent >= mb_strlen($line) ||
++            if ($indent >= strlen($line) ||
+                 ($commonIndent !== null && $indent >= $commonIndent)
+             ) {
+                 continue;
+@@ -49,7 +50,7 @@ class BlockString
+         if ($commonIndent) {
+             for ($i = 1; $i < $linesLength; $i++) {
+                 $line      = $lines[$i];
+-                $lines[$i] = mb_substr($line, $commonIndent);
++                $lines[$i] = (string) substr($line, $commonIndent);
+             }
+         }
+ 
+@@ -65,13 +66,11 @@ class BlockString
+         return implode("\n", $lines);
+     }
+ 
++    /**
++     * Indentation is ASCII, so counting bytes equals counting characters.
++     */
+     private static function leadingWhitespace($str)
+     {
+-        $i = 0;
+-        while ($i < mb_strlen($str) && ($str[$i] === ' ' || $str[$i] === '\t')) {
+-            $i++;
+-        }
+-
+-        return $i;
++        return strspn($str, " \t");
+     }
+ }
+diff --git a/src/Utils/PairSet.php b/src/Utils/PairSet.php
+index fe3a514c..94d37c02 100644
+--- a/src/Utils/PairSet.php
++++ b/src/Utils/PairSet.php
+@@ -4,9 +4,11 @@ declare(strict_types=1);
+ 
+ namespace GraphQL\Utils;
+ 
++use function strcmp;
++
+ /**
+- * A way to keep track of pairs of things when the ordering of the pair does
+- * not matter. We do this by maintaining a sort of double adjacency sets.
++ * A way to keep track of pairs of things when the ordering of the pair does not matter.
++ * Each pair is stored once, keyed by its lexically smaller member.
+  */
+ class PairSet
+ {
+@@ -27,8 +29,9 @@ class PairSet
+      */
+     public function has($a, $b, $areMutuallyExclusive)
+     {
+-        $first  = $this->data[$a] ?? null;
+-        $result = $first && isset($first[$b]) ? $first[$b] : null;
++        $result = strcmp($a, $b) < 0
++            ? $this->data[$a][$b] ?? null
++            : $this->data[$b][$a] ?? null;
+         if ($result === null) {
+             return false;
+         }
+@@ -49,18 +52,10 @@ class PairSet
+      */
+     public function add($a, $b, $areMutuallyExclusive)
+     {
+-        $this->pairSetAdd($a, $b, $areMutuallyExclusive);
+-        $this->pairSetAdd($b, $a, $areMutuallyExclusive);
+-    }
+-
+-    /**
+-     * @param string $a
+-     * @param string $b
+-     * @param bool   $areMutuallyExclusive
+-     */
+-    private function pairSetAdd($a, $b, $areMutuallyExclusive)
+-    {
+-        $this->data[$a]     = $this->data[$a] ?? [];
+-        $this->data[$a][$b] = $areMutuallyExclusive;
++        if (strcmp($a, $b) < 0) {
++            $this->data[$a][$b] = $areMutuallyExclusive;
++        } else {
++            $this->data[$b][$a] = $areMutuallyExclusive;
++        }
+     }
+ }
+diff --git a/src/Utils/Utils.php b/src/Utils/Utils.php
+index 5811ac0a..d2d11220 100644
+--- a/src/Utils/Utils.php
++++ b/src/Utils/Utils.php
+@@ -16,6 +16,7 @@ use InvalidArgumentException;
+ use LogicException;
+ use stdClass;
+ use Traversable;
++use function abs;
+ use function array_keys;
+ use function array_map;
+ use function array_reduce;
+@@ -49,6 +50,7 @@ use function range;
+ use function restore_error_handler;
+ use function set_error_handler;
+ use function sprintf;
++use function strlen;
+ use function strtolower;
+ use function unpack;
+ 
+@@ -636,13 +638,19 @@ class Utils
+     {
+         $optionsByDistance = [];
+         $threshold         = mb_strlen($input) * 0.4 + 1;
++        $inputLowerCase    = strtolower($input);
++        $inputLength       = strlen($input);
+         foreach ($options as $option) {
+             if ($input === $option) {
+                 $distance = 0;
++            } elseif ($inputLowerCase === strtolower($option)) {
++                $distance = 1;
++            } elseif (abs(strlen($option) - $inputLength) > $threshold) {
++                // levenshtein() costs time proportional to the product of the lengths and is never
++                // below their difference, so an oversized input does not need to be compared.
++                continue;
+             } else {
+-                $distance = (strtolower($input) === strtolower($option)
+-                    ? 1
+-                    : levenshtein($input, $option));
++                $distance = levenshtein($input, $option);
+             }
+             if ($distance > $threshold) {
+                 continue;
+diff --git a/src/Utils/Value.php b/src/Utils/Value.php
+index 636abe22..4cc81cf4 100644
+--- a/src/Utils/Value.php
++++ b/src/Utils/Value.php
+@@ -20,10 +20,12 @@ use function array_key_exists;
+ use function array_keys;
+ use function array_map;
+ use function array_merge;
++use function count;
+ use function is_array;
+ use function is_object;
+ use function is_string;
+ use function sprintf;
++use const PHP_INT_MAX;
+ 
+ /**
+  * Coerces a PHP value given a GraphQL Type.
+@@ -36,11 +38,21 @@ class Value
+     /**
+      * Given a type and any value, return a runtime value coerced to match the type.
+      *
++     * Coercion stops once it has encountered $maxErrors errors.
++     * $maxErrors must be positive; null means no limit.
++     *
+      * @param ScalarType|EnumType|InputObjectType|ListOfType|NonNull $type
+      * @param mixed[]                                                $path
+      */
+-    public static function coerceValue($value, InputType $type, $blameNode = null, ?array $path = null)
+-    {
++    public static function coerceValue(
++        $value,
++        InputType $type,
++        $blameNode = null,
++        ?array $path = null,
++        ?int $maxErrors = null
++    ) {
++        $maxErrors = $maxErrors ?? PHP_INT_MAX;
++
+         if ($type instanceof NonNull) {
+             if ($value === null) {
+                 return self::ofErrors([
+@@ -52,7 +64,7 @@ class Value
+                 ]);
+             }
+ 
+-            return self::coerceValue($value, $type->getWrappedType(), $blameNode, $path);
++            return self::coerceValue($value, $type->getWrappedType(), $blameNode, $path, $maxErrors);
+         }
+ 
+         if ($value === null) {
+@@ -121,10 +133,14 @@ class Value
+                         $itemValue,
+                         $itemType,
+                         $blameNode,
+-                        self::atPath($path, $index)
++                        self::atPath($path, $index),
++                        $maxErrors - count($errors)
+                     );
+                     if ($coercedItem['errors']) {
+                         $errors = self::add($errors, $coercedItem['errors']);
++                        if (count($errors) >= $maxErrors) {
++                            break;
++                        }
+                     } else {
+                         $coercedValue[] = $coercedItem['value'];
+                     }
+@@ -133,7 +149,7 @@ class Value
+                 return $errors ? self::ofErrors($errors) : self::ofValue($coercedValue);
+             }
+             // Lists accept a non-list value as a list of one.
+-            $coercedItem = self::coerceValue($value, $itemType, $blameNode);
++            $coercedItem = self::coerceValue($value, $itemType, $blameNode, null, $maxErrors);
+ 
+             return $coercedItem['errors'] ? $coercedItem : self::ofValue([$coercedItem['value']]);
+         }
+@@ -158,13 +174,18 @@ class Value
+             $coercedValue = [];
+             $fields       = $type->getFields();
+             foreach ($fields as $fieldName => $field) {
++                if (count($errors) >= $maxErrors) {
++                    return self::ofErrors($errors);
++                }
++
+                 if (array_key_exists($fieldName, $value)) {
+                     $fieldValue   = $value[$fieldName];
+                     $coercedField = self::coerceValue(
+                         $fieldValue,
+                         $field->getType(),
+                         $blameNode,
+-                        self::atPath($path, $fieldName)
++                        self::atPath($path, $fieldName),
++                        $maxErrors - count($errors)
+                     );
+                     if ($coercedField['errors']) {
+                         $errors = self::add($errors, $coercedField['errors']);
+@@ -191,6 +212,10 @@ class Value
+ 
+             // Ensure every provided field is defined.
+             foreach ($value as $fieldName => $field) {
++                if (count($errors) >= $maxErrors) {
++                    return self::ofErrors($errors);
++                }
++
+                 if (array_key_exists($fieldName, $fields)) {
+                     continue;
+                 }
+diff --git a/src/Validator/DocumentValidator.php b/src/Validator/DocumentValidator.php
+index 98a5871c..7adb783a 100644
+--- a/src/Validator/DocumentValidator.php
++++ b/src/Validator/DocumentValidator.php
+@@ -69,9 +69,30 @@ use function sprintf;
+  *
+  * Optionally a custom TypeInfo instance may be provided. If not provided, one
+  * will be created from the provided schema.
++ * Do not reuse a TypeInfo after validation aborted.
++ *
++ * Validation options:
++ *
++ * - **maxErrors**:
++ *   Validation aborts with an additional error once it finds more errors than this.
++ *   Defaults to 100.
++ * - **maxFragmentWork**:
++ *   Validation aborts with the error `Fragment work limit reached. Validation aborted.` once its rules walk more fragments, fragment spreads and variable usages than this while following fragments.
++ *   Defaults to 50000.
++ * - **maxFieldComparisonWork**:
++ *   Validation aborts with the error `Field comparison work limit reached. Validation aborted.` once OverlappingFieldsCanBeMerged compares more field pairs, fragment pairs, response names, arguments and types than this.
++ *   Defaults to 1000000.
++ * - **maxFieldConflicts**:
++ *   Validation aborts with the error `Field conflict limit reached. Validation aborted.` once OverlappingFieldsCanBeMerged finds more conflicting fields than this.
++ *   Defaults to 100.
+  */
+ class DocumentValidator
+ {
++    public const DEFAULT_MAX_ERRORS                = 100;
++    public const DEFAULT_MAX_FRAGMENT_WORK         = 50000;
++    public const DEFAULT_MAX_FIELD_COMPARISON_WORK = 1000000;
++    public const DEFAULT_MAX_FIELD_CONFLICTS       = 100;
++
+     /** @var ValidationRule[] */
+     private static $rules = [];
+ 
+@@ -91,6 +112,7 @@ class DocumentValidator
+      * Primary method for query validation. See class description for details.
+      *
+      * @param ValidationRule[]|null $rules
++     * @param array{maxErrors?: int, maxFragmentWork?: int, maxFieldComparisonWork?: int, maxFieldConflicts?: int} $options
+      *
+      * @return Error[]
+      *
+@@ -100,7 +122,8 @@ class DocumentValidator
+         Schema $schema,
+         DocumentNode $ast,
+         ?array $rules = null,
+-        ?TypeInfo $typeInfo = null
++        ?TypeInfo $typeInfo = null,
++        array $options = []
+     ) {
+         if ($rules === null) {
+             $rules = static::allRules();
+@@ -113,7 +136,7 @@ class DocumentValidator
+ 
+         $typeInfo = $typeInfo ?? new TypeInfo($schema);
+ 
+-        return static::visitUsingRules($schema, $typeInfo, $ast, $rules);
++        return static::visitUsingRules($schema, $typeInfo, $ast, $rules, $options);
+     }
+ 
+     /**
+@@ -210,18 +233,30 @@ class DocumentValidator
+      * This uses a specialized visitor which runs multiple visitors in parallel,
+      * while maintaining the visitor skip and break API.
+      *
+-     * @param ValidationRule[] $rules
++     * @param ValidationRule[]                                                                                $rules
++     * @param array{maxErrors?: int, maxFragmentWork?: int, maxFieldComparisonWork?: int, maxFieldConflicts?: int} $options Validation options, see the class description.
+      *
+      * @return Error[]
+      */
+-    public static function visitUsingRules(Schema $schema, TypeInfo $typeInfo, DocumentNode $documentNode, array $rules)
+-    {
+-        $context  = new ValidationContext($schema, $documentNode, $typeInfo);
+-        $visitors = [];
+-        foreach ($rules as $rule) {
+-            $visitors[] = $rule->getVisitor($context);
++    public static function visitUsingRules(
++        Schema $schema,
++        TypeInfo $typeInfo,
++        DocumentNode $documentNode,
++        array $rules,
++        array $options = []
++    ) {
++        $options += ['maxErrors' => self::DEFAULT_MAX_ERRORS];
++        $context  = new ValidationContext($schema, $documentNode, $typeInfo, $options);
++
++        try {
++            $visitors = [];
++            foreach ($rules as $rule) {
++                $visitors[] = $rule->getVisitor($context);
++            }
++            Visitor::visit($documentNode, Visitor::visitWithTypeInfo($typeInfo, Visitor::visitInParallel($visitors)));
++        } catch (ValidationAborted $e) {
++            // The context already holds the abort error.
+         }
+-        Visitor::visit($documentNode, Visitor::visitWithTypeInfo($typeInfo, Visitor::visitInParallel($visitors)));
+ 
+         return $context->getErrors();
+     }
+diff --git a/src/Validator/Rules/KnownArgumentNamesOnDirectives.php b/src/Validator/Rules/KnownArgumentNamesOnDirectives.php
+index bdde5d36..6bba02e4 100644
+--- a/src/Validator/Rules/KnownArgumentNamesOnDirectives.php
++++ b/src/Validator/Rules/KnownArgumentNamesOnDirectives.php
+@@ -7,18 +7,16 @@ namespace GraphQL\Validator\Rules;
+ use GraphQL\Error\Error;
+ use GraphQL\Language\AST\DirectiveDefinitionNode;
+ use GraphQL\Language\AST\DirectiveNode;
+-use GraphQL\Language\AST\InputValueDefinitionNode;
+ use GraphQL\Language\AST\NodeKind;
+ use GraphQL\Language\Visitor;
+ use GraphQL\Language\VisitorOperation;
+ use GraphQL\Type\Definition\Directive;
+-use GraphQL\Type\Definition\FieldArgument;
+ use GraphQL\Utils\Utils;
+ use GraphQL\Validator\ASTValidationContext;
+ use GraphQL\Validator\SDLValidationContext;
+ use GraphQL\Validator\ValidationContext;
++use function array_keys;
+ use function array_map;
+-use function in_array;
+ use function sprintf;
+ 
+ /**
+@@ -54,40 +52,42 @@ class KnownArgumentNamesOnDirectives extends ValidationRule
+ 
+     public function getASTVisitor(ASTValidationContext $context)
+     {
++        /** @var array<string, array<string, true>> $directiveArgs */
+         $directiveArgs     = [];
+         $schema            = $context->getSchema();
+         $definedDirectives = $schema !== null ? $schema->getDirectives() : Directive::getInternalDirectives();
+ 
+         foreach ($definedDirectives as $directive) {
+-            $directiveArgs[$directive->name] = array_map(
+-                static function (FieldArgument $arg) : string {
+-                    return $arg->name;
+-                },
+-                $directive->args
+-            );
++            $argNames = [];
++            foreach ($directive->args as $arg) {
++                $argNames[$arg->name] = true;
++            }
++
++            $directiveArgs[$directive->name] = $argNames;
+         }
+ 
+-        $astDefinitions = $context->getDocument()->definitions;
++        $suggestableDirectiveArgs = $directiveArgs;
++        $astDefinitions           = $context->getDocument()->definitions;
+         foreach ($astDefinitions as $def) {
+             if (! ($def instanceof DirectiveDefinitionNode)) {
+                 continue;
+             }
+ 
+-            $name = $def->name->value;
+-            if ($def->arguments !== null) {
+-                $directiveArgs[$name] = Utils::map(
+-                    $def->arguments ?? [],
+-                    static function (InputValueDefinitionNode $arg) : string {
+-                        return $arg->name->value;
+-                    }
+-                );
+-            } else {
+-                $directiveArgs[$name] = [];
++            $name     = $def->name->value;
++            $argNames = [];
++            foreach ($def->arguments ?? [] as $arg) {
++                $argNames[$arg->name->value] = true;
+             }
++
++            $directiveArgs[$name] = $argNames;
++            // Suggesting names an executable document defines would let a request choose the cost of suggestionList()
++            $suggestableDirectiveArgs[$name] = $context instanceof SDLValidationContext
++                ? $argNames
++                : [];
+         }
+ 
+         return [
+-            NodeKind::DIRECTIVE => static function (DirectiveNode $directiveNode) use ($directiveArgs, $context) : VisitorOperation {
++            NodeKind::DIRECTIVE => static function (DirectiveNode $directiveNode) use ($directiveArgs, $suggestableDirectiveArgs, $context) : VisitorOperation {
+                 $directiveName = $directiveNode->name->value;
+                 $knownArgs     = $directiveArgs[$directiveName] ?? null;
+ 
+@@ -97,11 +97,13 @@ class KnownArgumentNamesOnDirectives extends ValidationRule
+ 
+                 foreach ($directiveNode->arguments as $argNode) {
+                     $argName = $argNode->name->value;
+-                    if (in_array($argName, $knownArgs, true)) {
++                    if (isset($knownArgs[$argName])) {
+                         continue;
+                     }
+ 
+-                    $suggestions = Utils::suggestionList($argName, $knownArgs);
++                    // Keys that look like integers are cast to int by PHP
++                    $suggestableArgNames = array_map('strval', array_keys($suggestableDirectiveArgs[$directiveName]));
++                    $suggestions         = Utils::suggestionList($argName, $suggestableArgNames);
+                     $context->reportError(new Error(
+                         self::unknownDirectiveArgMessage($argName, $directiveName, $suggestions),
+                         [$argNode]
+diff --git a/src/Validator/Rules/KnownDirectives.php b/src/Validator/Rules/KnownDirectives.php
+index 758e8611..3e9482ad 100644
+--- a/src/Validator/Rules/KnownDirectives.php
++++ b/src/Validator/Rules/KnownDirectives.php
+@@ -36,14 +36,12 @@ use GraphQL\Language\AST\UnionTypeExtensionNode;
+ use GraphQL\Language\AST\VariableDefinitionNode;
+ use GraphQL\Language\DirectiveLocation;
+ use GraphQL\Type\Definition\Directive;
+-use GraphQL\Utils\Utils;
+ use GraphQL\Validator\ASTValidationContext;
+ use GraphQL\Validator\SDLValidationContext;
+ use GraphQL\Validator\ValidationContext;
+-use function array_map;
++use function array_fill_keys;
+ use function count;
+ use function get_class;
+-use function in_array;
+ use function sprintf;
+ 
+ class KnownDirectives extends ValidationRule
+@@ -67,7 +65,7 @@ class KnownDirectives extends ValidationRule
+             : Directive::getInternalDirectives();
+ 
+         foreach ($definedDirectives as $directive) {
+-            $locationsMap[$directive->name] = $directive->locations;
++            $locationsMap[$directive->name] = array_fill_keys($directive->locations, true);
+         }
+ 
+         $astDefinition = $context->getDocument()->definitions;
+@@ -77,12 +75,12 @@ class KnownDirectives extends ValidationRule
+                 continue;
+             }
+ 
+-            $locationsMap[$def->name->value] = Utils::map(
+-                $def->locations,
+-                static function ($name) : string {
+-                    return $name->value;
+-                }
+-            );
++            $locationNames = [];
++            foreach ($def->locations as $location) {
++                $locationNames[$location->value] = true;
++            }
++
++            $locationsMap[$def->name->value] = $locationNames;
+         }
+ 
+         return [
+@@ -110,7 +108,7 @@ class KnownDirectives extends ValidationRule
+ 
+                 $candidateLocation = $this->getDirectiveLocationForASTPath($ancestors);
+ 
+-                if (! $candidateLocation || in_array($candidateLocation, $locations, true)) {
++                if (! $candidateLocation || isset($locations[$candidateLocation])) {
+                     return;
+                 }
+                 $context->reportError(
+diff --git a/src/Validator/Rules/NoFragmentCycles.php b/src/Validator/Rules/NoFragmentCycles.php
+index eec546de..f3c99527 100644
+--- a/src/Validator/Rules/NoFragmentCycles.php
++++ b/src/Validator/Rules/NoFragmentCycles.php
+@@ -11,15 +11,21 @@ use GraphQL\Language\AST\NodeKind;
+ use GraphQL\Language\Visitor;
+ use GraphQL\Language\VisitorOperation;
+ use GraphQL\Utils\Utils;
++use GraphQL\Validator\ValidationAborted;
+ use GraphQL\Validator\ValidationContext;
+ use function array_pop;
+ use function array_slice;
++use function array_values;
+ use function count;
+ use function implode;
+ use function sprintf;
++use function strlen;
++use function substr;
+ 
+ class NoFragmentCycles extends ValidationRule
+ {
++    protected const MAX_CYCLE_DETAIL_LENGTH = 1000;
++
+     /** @var bool[] */
+     public $visitedFrags;
+ 
+@@ -46,56 +52,108 @@ class NoFragmentCycles extends ValidationRule
+                 return Visitor::skipNode();
+             },
+             NodeKind::FRAGMENT_DEFINITION  => function (FragmentDefinitionNode $node) use ($context) : VisitorOperation {
+-                $this->detectCycleRecursive($node, $context);
++                $this->detectCycles($node, $context);
+ 
+                 return Visitor::skipNode();
+             },
+         ];
+     }
+ 
+-    private function detectCycleRecursive(FragmentDefinitionNode $fragment, ValidationContext $context)
++    /**
++     * @throws ValidationAborted
++     */
++    private function detectCycles(FragmentDefinitionNode $fragment, ValidationContext $context) : void
+     {
+-        if (isset($this->visitedFrags[$fragment->name->value])) {
++        $spreadNodes = $this->enterFragment($fragment, $context);
++        if ($spreadNodes === null) {
+             return;
+         }
+ 
+-        $fragmentName                      = $fragment->name->value;
++        try {
++            $stack = [[$fragment->name->value, $spreadNodes, 0]];
++            while ($stack !== []) {
++                $top                                        = count($stack) - 1;
++                [$fragmentName, $spreadNodes, $spreadIndex] = $stack[$top];
++
++                if (! isset($spreadNodes[$spreadIndex])) {
++                    array_pop($stack);
++                    if ($stack !== []) {
++                        array_pop($this->spreadPath);
++                    }
++
++                    $this->spreadPathIndexByName[$fragmentName] = null;
++                    continue;
++                }
++
++                $stack[$top] = [$fragmentName, $spreadNodes, $spreadIndex + 1];
++                $spreadNode  = $spreadNodes[$spreadIndex];
++                $spreadName  = $spreadNode->name->value;
++                $cycleIndex  = $this->spreadPathIndexByName[$spreadName] ?? null;
++
++                $this->spreadPath[] = $spreadNode;
++                if ($cycleIndex === null) {
++                    $spreadFragment        = $context->getFragment($spreadName);
++                    $spreadFragmentSpreads = $spreadFragment === null
++                        ? null
++                        : $this->enterFragment($spreadFragment, $context);
++                    if ($spreadFragmentSpreads !== null) {
++                        $stack[] = [$spreadName, $spreadFragmentSpreads, 0];
++                        continue;
++                    }
++                } else {
++                    $this->reportCycle($spreadName, $cycleIndex, $context);
++                }
++
++                array_pop($this->spreadPath);
++            }
++        } finally {
++            // Keep no nodes of the document after the walk ends or aborts.
++            $this->spreadPath            = [];
++            $this->spreadPathIndexByName = [];
++        }
++    }
++
++    /**
++     * @return FragmentSpreadNode[]|null
++     *
++     * @throws ValidationAborted
++     */
++    private function enterFragment(FragmentDefinitionNode $fragment, ValidationContext $context) : ?array
++    {
++        $fragmentName = $fragment->name->value;
++        if (isset($this->visitedFrags[$fragmentName])) {
++            return null;
++        }
++
+         $this->visitedFrags[$fragmentName] = true;
+ 
+         $spreadNodes = $context->getFragmentSpreads($fragment);
+-
++        $context->spendFragmentWork(count($spreadNodes));
+         if (count($spreadNodes) === 0) {
+-            return;
++            return null;
+         }
+ 
+         $this->spreadPathIndexByName[$fragmentName] = count($this->spreadPath);
+ 
+-        for ($i = 0; $i < count($spreadNodes); $i++) {
+-            $spreadNode = $spreadNodes[$i];
+-            $spreadName = $spreadNode->name->value;
+-            $cycleIndex = $this->spreadPathIndexByName[$spreadName] ?? null;
++        return array_values($spreadNodes);
++    }
+ 
+-            $this->spreadPath[] = $spreadNode;
+-            if ($cycleIndex === null) {
+-                $spreadFragment = $context->getFragment($spreadName);
+-                if ($spreadFragment) {
+-                    $this->detectCycleRecursive($spreadFragment, $context);
+-                }
+-            } else {
+-                $cyclePath     = array_slice($this->spreadPath, $cycleIndex);
+-                $fragmentNames = Utils::map(array_slice($cyclePath, 0, -1), static function ($s) {
+-                    return $s->name->value;
+-                });
+-
+-                $context->reportError(new Error(
+-                    self::cycleErrorMessage($spreadName, $fragmentNames),
+-                    $cyclePath
+-                ));
+-            }
+-            array_pop($this->spreadPath);
+-        }
++    /**
++     * @throws ValidationAborted
++     */
++    private function reportCycle(string $spreadName, int $cycleIndex, ValidationContext $context) : void
++    {
++        $context->spendFragmentWork(count($this->spreadPath) - $cycleIndex);
++
++        $cyclePath     = array_slice($this->spreadPath, $cycleIndex);
++        $fragmentNames = Utils::map(array_slice($cyclePath, 0, -1), static function ($s) {
++            return $s->name->value;
++        });
+ 
+-        $this->spreadPathIndexByName[$fragmentName] = null;
++        $context->reportError(new Error(
++            self::cycleErrorMessage($spreadName, $fragmentNames),
++            $cyclePath
++        ));
+     }
+ 
+     /**
+@@ -105,8 +163,15 @@ class NoFragmentCycles extends ValidationRule
+     {
+         return sprintf(
+             'Cannot spread fragment "%s" within itself%s.',
+-            $fragName,
+-            count($spreadNames) > 0 ? ' via ' . implode(', ', $spreadNames) : ''
++            static::abbreviate((string) $fragName),
++            count($spreadNames) > 0 ? ' via ' . static::abbreviate(implode(', ', $spreadNames)) : ''
+         );
+     }
++
++    protected static function abbreviate(string $text) : string
++    {
++        return strlen($text) > static::MAX_CYCLE_DETAIL_LENGTH
++            ? substr($text, 0, static::MAX_CYCLE_DETAIL_LENGTH) . '...'
++            : $text;
++    }
+ }
+diff --git a/src/Validator/Rules/NoUnusedFragments.php b/src/Validator/Rules/NoUnusedFragments.php
+index 4315c547..bb72fa74 100644
+--- a/src/Validator/Rules/NoUnusedFragments.php
++++ b/src/Validator/Rules/NoUnusedFragments.php
+@@ -41,10 +41,8 @@ class NoUnusedFragments extends ValidationRule
+                 'leave' => function () use ($context) : void {
+                     $fragmentNameUsed = [];
+ 
+-                    foreach ($this->operationDefs as $operation) {
+-                        foreach ($context->getRecursivelyReferencedFragments($operation) as $fragment) {
+-                            $fragmentNameUsed[$fragment->name->value] = true;
+-                        }
++                    foreach ($context->getRecursivelyReferencedFragmentsForOperations($this->operationDefs) as $fragment) {
++                        $fragmentNameUsed[$fragment->name->value] = true;
+                     }
+ 
+                     foreach ($this->fragmentDefs as $fragmentDef) {
+diff --git a/src/Validator/Rules/OverlappingFieldsCanBeMerged.php b/src/Validator/Rules/OverlappingFieldsCanBeMerged.php
+index 63073139..66ee06c8 100644
+--- a/src/Validator/Rules/OverlappingFieldsCanBeMerged.php
++++ b/src/Validator/Rules/OverlappingFieldsCanBeMerged.php
+@@ -13,6 +13,7 @@ use GraphQL\Language\AST\InlineFragmentNode;
+ use GraphQL\Language\AST\Node;
+ use GraphQL\Language\AST\NodeKind;
+ use GraphQL\Language\AST\SelectionSetNode;
++use GraphQL\Language\Parser;
+ use GraphQL\Language\Printer;
+ use GraphQL\Type\Definition\CompositeType;
+ use GraphQL\Type\Definition\InterfaceType;
+@@ -22,19 +23,31 @@ use GraphQL\Type\Definition\ObjectType;
+ use GraphQL\Type\Definition\Type;
+ use GraphQL\Utils\PairSet;
+ use GraphQL\Utils\TypeInfo;
++use GraphQL\Validator\ValidationAborted;
+ use GraphQL\Validator\ValidationContext;
+ use SplObjectStorage;
+ use function array_keys;
+ use function array_map;
+ use function array_merge;
+-use function array_reduce;
++use function array_push;
++use function array_slice;
++use function assert;
+ use function count;
++use function hash;
+ use function implode;
+ use function is_array;
++use function serialize;
++use function spl_object_id;
+ use function sprintf;
++use function strlen;
++use function substr;
+ 
+ class OverlappingFieldsCanBeMerged extends ValidationRule
+ {
++    private const MAX_CONFLICT_DETAIL_LENGTH = 1000;
++
++    private const MAX_CONFLICT_NODES = 20;
++
+     /**
+      * A memoization for when two fragments are compared "between" each other for
+      * conflicts. Two fragments may be compared many times, so memoizing this can
+@@ -53,31 +66,116 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+      */
+     private $cachedFieldsAndFragmentNames;
+ 
++    /**
++     * Structural fingerprints of selection sets, used to deduplicate fields.
++     *
++     * @var SplObjectStorage<SelectionSetNode, string>
++     */
++    private $selectionSetFingerprints;
++
++    /** @var SplObjectStorage<Node, string> */
++    private $printedValues;
++
++    /** @var bool[][] */
++    private $sameFieldArguments;
++
++    /**
++     * The number of nested field and fragment comparisons in progress. It is
++     * bounded to avoid a stack overflow on deep chains of nested fragments.
++     *
++     * @var int
++     */
++    private $comparisonDepth = 0;
++
++    /**
++     * Whether the comparison depth limit was reached while validating the
++     * current document. The rule then skips all further comparisons.
++     *
++     * @var bool
++     */
++    private $aborted = false;
++
+     public function getVisitor(ValidationContext $context)
+     {
+-        $this->comparedFragmentPairs        = new PairSet();
+-        $this->cachedFieldsAndFragmentNames = new SplObjectStorage();
++        $this->resetValidationState();
+ 
+         return [
++            NodeKind::DOCUMENT      => [
++                'leave' => function () : void {
++                    $this->resetValidationState();
++                },
++            ],
+             NodeKind::SELECTION_SET => function (SelectionSetNode $selectionSet) use ($context) : void {
+-                $conflicts = $this->findConflictsWithinSelectionSet(
+-                    $context,
+-                    $context->getParentType(),
+-                    $selectionSet
+-                );
++                if ($this->aborted) {
++                    return;
++                }
++
++                try {
++                    $conflicts = $this->findConflictsWithinSelectionSet(
++                        $context,
++                        $context->getParentType(),
++                        $selectionSet
++                    );
+ 
+-                foreach ($conflicts as $conflict) {
+-                    [[$responseName, $reason], $fields1, $fields2] = $conflict;
++                    foreach ($conflicts as $conflict) {
++                        [[$responseName, $reason], $fields1, $fields2] = $conflict;
+ 
+-                    $context->reportError(new Error(
+-                        self::fieldsConflictMessage($responseName, $reason),
+-                        array_merge($fields1, $fields2)
+-                    ));
++                        $context->reportError(new Error(
++                            self::fieldsConflictMessage($responseName, $reason),
++                            array_merge($fields1, $fields2)
++                        ));
++                    }
++                } catch (ValidationAborted $e) {
++                    $depthLimitReached = $this->aborted;
++                    $this->resetValidationState();
++                    if (! $depthLimitReached) {
++                        // The context aborted all of validation.
++                        throw $e;
++                    }
++
++                    $this->aborted = true;
++                    $context->reportError(new Error('Field comparison depth limit reached. Validation of overlapping fields aborted.'));
+                 }
+             },
+         ];
+     }
+ 
++    /**
++     * The rule instance is shared between validations, so its caches must not outlive one.
++     */
++    private function resetValidationState() : void
++    {
++        $this->comparedFragmentPairs        = new PairSet();
++        $this->cachedFieldsAndFragmentNames = new SplObjectStorage();
++        $this->selectionSetFingerprints     = new SplObjectStorage();
++        $this->printedValues                = new SplObjectStorage();
++        $this->sameFieldArguments           = [];
++        $this->comparisonDepth              = 0;
++        $this->aborted                      = false;
++    }
++
++    /**
++     * Aborts the comparisons once they nest deeper than the parser recursion
++     * limit, before the call stack overflows.
++     *
++     * @throws ValidationAborted
++     */
++    private function enterFieldComparison() : void
++    {
++        if ($this->comparisonDepth >= Parser::DEFAULT_RECURSION_LIMIT) {
++            $this->aborted = true;
++
++            throw new ValidationAborted();
++        }
++
++        ++$this->comparisonDepth;
++    }
++
++    private function leaveFieldComparison() : void
++    {
++        --$this->comparisonDepth;
++    }
++
+     /**
+      * Find all conflicts found "within" a selection set, including those found
+      * via spreading in fragments. Called when visiting each SelectionSet in the
+@@ -168,7 +266,10 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+                 $astAndDefs,
+                 $fragmentNames
+             );
+-            $cached                                            = [$astAndDefs, array_keys($fragmentNames)];
++            $cached                                            = [
++                array_map([$this, 'deduplicateFields'], $astAndDefs),
++                array_keys($fragmentNames),
++            ];
+             $this->cachedFieldsAndFragmentNames[$selectionSet] = $cached;
+         }
+ 
+@@ -327,6 +428,99 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         }
+     }
+ 
++    /**
++     * @param mixed[][] $fields
++     *
++     * @return mixed[][]
++     */
++    private function deduplicateFields(array $fields) : array
++    {
++        if (count($fields) <= 1) {
++            return $fields;
++        }
++
++        $unique = [];
++        $seen   = [];
++        foreach ($fields as $field) {
++            $key = $this->fieldFingerprint($field);
++            if (isset($seen[$key])) {
++                continue;
++            }
++
++            $seen[$key] = true;
++            $unique[]   = $field;
++        }
++
++        return $unique;
++    }
++
++    /**
++     * @param mixed[] $field
++     */
++    private function fieldFingerprint(array $field) : string
++    {
++        [$parentType, $ast] = $field;
++
++        $parentTypeId            = $parentType !== null
++            ? spl_object_id($parentType)
++            : '';
++        $name                    = $ast->name->value;
++        $selectionSetFingerprint = $ast->selectionSet !== null
++            ? $this->selectionSetFingerprint($ast->selectionSet)
++            : '';
++
++        $fingerprint = $parentTypeId . ':' . $name . ':' . $selectionSetFingerprint;
++
++        foreach ($ast->arguments ?? [] as $argument) {
++            $fingerprint .= ':' . $argument->name->value . '=' . $this->printedValue($argument->value);
++        }
++
++        return $fingerprint;
++    }
++
++    private function selectionSetFingerprint(SelectionSetNode $selectionSet) : string
++    {
++        if (! isset($this->selectionSetFingerprints[$selectionSet])) {
++            $this->selectionSetFingerprints[$selectionSet] = $this->computeSelectionSetFingerprint($selectionSet);
++        }
++
++        return $this->selectionSetFingerprints[$selectionSet];
++    }
++
++    private function computeSelectionSetFingerprint(SelectionSetNode $selectionSet) : string
++    {
++        $selections = [];
++        foreach ($selectionSet->selections as $selection) {
++            if ($selection instanceof FragmentSpreadNode) {
++                $selections[] = ['...', $selection->name->value];
++            } elseif ($selection instanceof InlineFragmentNode) {
++                $selections[] = [
++                    '... on',
++                    $selection->typeCondition !== null ? $selection->typeCondition->name->value : null,
++                    $this->selectionSetFingerprint($selection->selectionSet),
++                ];
++            } else {
++                assert($selection instanceof FieldNode);
++                $arguments = [];
++                foreach ($selection->arguments ?? [] as $argument) {
++                    $arguments[] = [$argument->name->value, $this->printedValue($argument->value)];
++                }
++
++                $selections[] = [
++                    $selection->alias !== null ? $selection->alias->value : null,
++                    $selection->name->value,
++                    $arguments,
++                    $selection->selectionSet !== null
++                        ? $this->selectionSetFingerprint($selection->selectionSet)
++                        : null,
++                ];
++            }
++        }
++
++        // serialize() rather than upstream's json_encode(..., JSON_THROW_ON_ERROR), which needs PHP 7.3.
++        return hash('sha256', serialize($selections));
++    }
++
+     /**
+      * Determines if there is a conflict between two particular fields, including
+      * comparing their sub-fields.
+@@ -345,6 +539,8 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         array $field1,
+         array $field2
+     ) {
++        $context->spendFieldComparisonWork(2);
++
+         [$parentType1, $ast1, $def1] = $field1;
+         [$parentType2, $ast2, $def2] = $field2;
+ 
+@@ -373,28 +569,16 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+             $name1 = $ast1->name->value;
+             $name2 = $ast2->name->value;
+             if ($name1 !== $name2) {
+-                return [
+-                    [$responseName, sprintf('%s and %s are different fields', $name1, $name2)],
+-                    [$ast1],
+-                    [$ast2],
+-                ];
++                return $this->leafConflict($context, $responseName, sprintf('%s and %s are different fields', $name1, $name2), $ast1, $ast2);
+             }
+ 
+-            if (! $this->sameArguments($ast1->arguments ?? [], $ast2->arguments ?? [])) {
+-                return [
+-                    [$responseName, 'they have differing arguments'],
+-                    [$ast1],
+-                    [$ast2],
+-                ];
++            if (! $this->fieldsHaveSameArguments($context, $ast1, $ast2)) {
++                return $this->leafConflict($context, $responseName, 'they have differing arguments', $ast1, $ast2);
+             }
+         }
+ 
+-        if ($type1 && $type2 && $this->doTypesConflict($type1, $type2)) {
+-            return [
+-                [$responseName, sprintf('they return conflicting types %s and %s', $type1, $type2)],
+-                [$ast1],
+-                [$ast2],
+-            ];
++        if ($type1 && $type2 && $this->doTypesConflict($context, $type1, $type2)) {
++            return $this->leafConflict($context, $responseName, sprintf('they return conflicting types %s and %s', $type1, $type2), $ast1, $ast2);
+         }
+ 
+         // Collect and compare sub-fields. Use the same "visited fragment names" list
+@@ -403,6 +587,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         $selectionSet1 = $ast1->selectionSet;
+         $selectionSet2 = $ast2->selectionSet;
+         if ($selectionSet1 && $selectionSet2) {
++            $this->enterFieldComparison();
+             $conflicts = $this->findConflictsBetweenSubSelectionSets(
+                 $context,
+                 $areMutuallyExclusive,
+@@ -411,6 +596,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+                 Type::getNamedType($type2),
+                 $selectionSet2
+             );
++            $this->leaveFieldComparison();
+ 
+             return $this->subfieldConflicts(
+                 $conflicts,
+@@ -423,25 +609,65 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         return null;
+     }
+ 
++    /**
++     * @return mixed[]
++     *
++     * @throws ValidationAborted
++     */
++    private function leafConflict(ValidationContext $context, string $responseName, string $reason, FieldNode $ast1, FieldNode $ast2) : array
++    {
++        $context->countFieldConflict([$ast1, $ast2]);
++
++        return [
++            [$responseName, self::abbreviate($reason)],
++            [$ast1],
++            [$ast2],
++        ];
++    }
++
++    /**
++     * @throws ValidationAborted
++     */
++    private function fieldsHaveSameArguments(ValidationContext $context, FieldNode $ast1, FieldNode $ast2) : bool
++    {
++        $arguments1 = $ast1->arguments ?? [];
++        $arguments2 = $ast2->arguments ?? [];
++        if (count($arguments1) === 0 && count($arguments2) === 0) {
++            return true;
++        }
++
++        $id1 = spl_object_id($ast1);
++        $id2 = spl_object_id($ast2);
++        if (! isset($this->sameFieldArguments[$id1][$id2])) {
++            $this->sameFieldArguments[$id1][$id2] = $this->sameArguments($context, $arguments1, $arguments2);
++        }
++
++        return $this->sameFieldArguments[$id1][$id2];
++    }
++
+     /**
+      * @param ArgumentNode[] $arguments1
+      * @param ArgumentNode[] $arguments2
+      *
+      * @return bool
++     *
++     * @throws ValidationAborted
+      */
+-    private function sameArguments($arguments1, $arguments2)
++    private function sameArguments(ValidationContext $context, $arguments1, $arguments2)
+     {
+         if (count($arguments1) !== count($arguments2)) {
+             return false;
+         }
++
++        $argumentsByName2 = [];
++        foreach ($arguments2 as $argument) {
++            $argumentsByName2[$argument->name->value] = $argumentsByName2[$argument->name->value] ?? $argument;
++        }
++
+         foreach ($arguments1 as $argument1) {
+-            $argument2 = null;
+-            foreach ($arguments2 as $argument) {
+-                if ($argument->name->value === $argument1->name->value) {
+-                    $argument2 = $argument;
+-                    break;
+-                }
+-            }
++            $context->spendFieldComparisonWork(1);
++
++            $argument2 = $argumentsByName2[$argument1->name->value] ?? null;
+             if (! $argument2) {
+                 return false;
+             }
+@@ -459,34 +685,50 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+      */
+     private function sameValue(Node $value1, Node $value2)
+     {
+-        return (! $value1 && ! $value2) || (Printer::doPrint($value1) === Printer::doPrint($value2));
++        return $this->printedValue($value1) === $this->printedValue($value2);
++    }
++
++    private function printedValue(Node $value) : string
++    {
++        if (! isset($this->printedValues[$value])) {
++            $this->printedValues[$value] = Printer::doPrint($value);
++        }
++
++        return $this->printedValues[$value];
+     }
+ 
+     /**
+      * Two types conflict if both types could not apply to a value simultaneously.
+      * Composite types are ignored as their individual field types will be compared
+      * later recursively. However List and Non-Null types must match.
++     *
++     * @throws ValidationAborted
+      */
+-    private function doTypesConflict(Type $type1, Type $type2) : bool
++    private function doTypesConflict(ValidationContext $context, Type $type1, Type $type2) : bool
+     {
++        if ($type1 === $type2) {
++            return false;
++        }
++
++        $context->spendFieldComparisonWork(1);
+         if ($type1 instanceof ListOfType) {
+             return $type2 instanceof ListOfType
+-                ? $this->doTypesConflict($type1->getWrappedType(), $type2->getWrappedType())
++                ? $this->doTypesConflict($context, $type1->getWrappedType(), $type2->getWrappedType())
+                 : true;
+         }
+         if ($type2 instanceof ListOfType) {
+             return $type1 instanceof ListOfType
+-                ? $this->doTypesConflict($type1->getWrappedType(), $type2->getWrappedType())
++                ? $this->doTypesConflict($context, $type1->getWrappedType(), $type2->getWrappedType())
+                 : true;
+         }
+         if ($type1 instanceof NonNull) {
+             return $type2 instanceof NonNull
+-                ? $this->doTypesConflict($type1->getWrappedType(), $type2->getWrappedType())
++                ? $this->doTypesConflict($context, $type1->getWrappedType(), $type2->getWrappedType())
+                 : true;
+         }
+         if ($type2 instanceof NonNull) {
+             return $type1 instanceof NonNull
+-                ? $this->doTypesConflict($type1->getWrappedType(), $type2->getWrappedType())
++                ? $this->doTypesConflict($context, $type1->getWrappedType(), $type2->getWrappedType())
+                 : true;
+         }
+         if (Type::isLeafType($type1) || Type::isLeafType($type2)) {
+@@ -614,6 +856,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         // maps, each field from the first field map must be compared to every field
+         // in the second field map to find potential conflicts.
+         foreach ($fieldMap1 as $responseName => $fields1) {
++            $context->spendFieldComparisonWork(1);
+             if (! isset($fieldMap2[$responseName])) {
+                 continue;
+             }
+@@ -658,6 +901,12 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         array $fieldMap,
+         $fragmentName
+     ) {
++        $context->spendFieldComparisonWork(1);
++
++        if (count($fieldMap) === 0) {
++            return;
++        }
++
+         if (isset($comparedFragments[$fragmentName])) {
+             return;
+         }
+@@ -690,6 +939,11 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         // (E) Then collect any conflicts between the provided collection of fields
+         // and any fragment names found in the given fragment.
+         $fragmentNames2Length = count($fragmentNames2);
++        if ($fragmentNames2Length === 0) {
++            return;
++        }
++
++        $this->enterFieldComparison();
+         for ($i = 0; $i < $fragmentNames2Length; $i++) {
+             $this->collectConflictsBetweenFieldsAndFragment(
+                 $context,
+@@ -700,6 +954,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+                 $fragmentNames2[$i]
+             );
+         }
++        $this->leaveFieldComparison();
+     }
+ 
+     /**
+@@ -742,6 +997,8 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+         $fragmentName1,
+         $fragmentName2
+     ) {
++        $context->spendFieldComparisonWork(2);
++
+         // No need to compare a fragment to itself.
+         if ($fragmentName1 === $fragmentName2) {
+             return;
+@@ -787,9 +1044,16 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+             $fieldMap2
+         );
+ 
++        $fragmentNames1Length = count($fragmentNames1);
++        $fragmentNames2Length = count($fragmentNames2);
++        if ($fragmentNames1Length === 0 && $fragmentNames2Length === 0) {
++            return;
++        }
++
++        $this->enterFieldComparison();
++
+         // (G) Then collect conflicts between the first fragment and any nested
+         // fragments spread in the second fragment.
+-        $fragmentNames2Length = count($fragmentNames2);
+         for ($j = 0; $j < $fragmentNames2Length; $j++) {
+             $this->collectConflictsBetweenFragments(
+                 $context,
+@@ -802,7 +1066,6 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+ 
+         // (G) Then collect conflicts between the second fragment and any nested
+         // fragments spread in the first fragment.
+-        $fragmentNames1Length = count($fragmentNames1);
+         for ($i = 0; $i < $fragmentNames1Length; $i++) {
+             $this->collectConflictsBetweenFragments(
+                 $context,
+@@ -812,6 +1075,8 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+                 $fragmentName2
+             );
+         }
++
++        $this->leaveFieldComparison();
+     }
+ 
+     /**
+@@ -843,23 +1108,33 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+                     $conflicts
+                 ),
+             ],
+-            array_reduce(
+-                $conflicts,
+-                static function ($allFields, $conflict) : array {
+-                    return array_merge($allFields, $conflict[1]);
+-                },
+-                [$ast1]
+-            ),
+-            array_reduce(
+-                $conflicts,
+-                static function ($allFields, $conflict) : array {
+-                    return array_merge($allFields, $conflict[2]);
+-                },
+-                [$ast2]
+-            ),
++            self::conflictNodes($ast1, $conflicts, 1),
++            self::conflictNodes($ast2, $conflicts, 2),
+         ];
+     }
+ 
++    /**
++     * Keeps the deepest fields, like graphql-js, so locations stay bounded.
++     *
++     * @param mixed[][] $conflicts
++     *
++     * @return FieldNode[]
++     */
++    private static function conflictNodes(FieldNode $ast, array $conflicts, int $side) : array
++    {
++        $nodes = [$ast];
++        foreach ($conflicts as $conflict) {
++            $remaining = self::MAX_CONFLICT_NODES - count($nodes);
++            if ($remaining === 0) {
++                break;
++            }
++
++            array_push($nodes, ...array_slice($conflict[$side], -$remaining));
++        }
++
++        return $nodes;
++    }
++
+     /**
+      * @param string $responseName
+      * @param string $reason
+@@ -870,7 +1145,7 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+ 
+         return sprintf(
+             'Fields "%s" conflict because %s. Use different aliases on the fields to fetch both if this was intentional.',
+-            $responseName,
++            self::abbreviate((string) $responseName),
+             $reasonMessage
+         );
+     }
+@@ -884,14 +1159,21 @@ class OverlappingFieldsCanBeMerged extends ValidationRule
+ 
+                     $reasonMessage = self::reasonMessage($subReason);
+ 
+-                    return sprintf('subfields "%s" conflict because %s', $responseName, $reasonMessage);
++                    return sprintf('subfields "%s" conflict because %s', self::abbreviate((string) $responseName), $reasonMessage);
+                 },
+                 $reason
+             );
+ 
+-            return implode(' and ', $tmp);
++            return self::abbreviate(implode(' and ', $tmp));
+         }
+ 
+         return $reason;
+     }
++
++    private static function abbreviate(string $text) : string
++    {
++        return strlen($text) > self::MAX_CONFLICT_DETAIL_LENGTH
++            ? substr($text, 0, self::MAX_CONFLICT_DETAIL_LENGTH) . '...'
++            : $text;
++    }
+ }
+diff --git a/src/Validator/ValidationAborted.php b/src/Validator/ValidationAborted.php
+new file mode 100644
+index 00000000..be391f21
+--- /dev/null
++++ b/src/Validator/ValidationAborted.php
+@@ -0,0 +1,16 @@
++<?php
++
++declare(strict_types=1);
++
++namespace GraphQL\Validator;
++
++use Exception;
++
++/**
++ * Thrown by ValidationContext once validation exceeds its error, fragment work, field comparison work or field conflict limit,
++ * which aborts validation. OverlappingFieldsCanBeMerged also throws it internally to stop
++ * its own comparisons once they nest too deeply; it catches it and reports an error.
++ */
++class ValidationAborted extends Exception
++{
++}
+diff --git a/src/Validator/ValidationContext.php b/src/Validator/ValidationContext.php
+index a58d7132..4eb1e9eb 100644
+--- a/src/Validator/ValidationContext.php
++++ b/src/Validator/ValidationContext.php
+@@ -4,6 +4,7 @@ declare(strict_types=1);
+ 
+ namespace GraphQL\Validator;
+ 
++use GraphQL\Error\Error;
+ use GraphQL\Error\InvariantViolation;
+ use GraphQL\Language\AST\DocumentNode;
+ use GraphQL\Language\AST\FieldNode;
+@@ -11,6 +12,7 @@ use GraphQL\Language\AST\FragmentDefinitionNode;
+ use GraphQL\Language\AST\FragmentSpreadNode;
+ use GraphQL\Language\AST\HasSelectionSet;
+ use GraphQL\Language\AST\InlineFragmentNode;
++use GraphQL\Language\AST\Node;
+ use GraphQL\Language\AST\NodeKind;
+ use GraphQL\Language\AST\OperationDefinitionNode;
+ use GraphQL\Language\AST\SelectionSetNode;
+@@ -29,10 +31,14 @@ use GraphQL\Type\Definition\Type;
+ use GraphQL\Type\Schema;
+ use GraphQL\Utils\TypeInfo;
+ use SplObjectStorage;
++use function array_keys;
+ use function array_merge;
+ use function array_pop;
+ use function assert;
+ use function count;
++use function implode;
++use function ksort;
++use const PHP_INT_MAX;
+ 
+ /**
+  * An instance of this class is passed as the "this" context to all validators,
+@@ -50,8 +56,23 @@ class ValidationContext extends ASTValidationContext
+     /** @var SplObjectStorage */
+     private $fragmentSpreads;
+ 
+-    /** @var SplObjectStorage */
+-    private $recursivelyReferencedFragments;
++    /** @var array<string, FragmentDefinitionNode[]> */
++    private $recursivelyReferencedFragments = [];
++
++    /** @var array<string, mixed[][]> */
++    private $recursiveFragmentVariableUsages = [];
++
++    /** @var int */
++    private $remainingFragmentWork;
++
++    /** @var int */
++    private $remainingFieldComparisonWork;
++
++    /** @var int */
++    private $remainingFieldConflicts;
++
++    /** @var bool */
++    private $aborted = false;
+ 
+     /** @var SplObjectStorage */
+     private $variableUsages;
+@@ -59,14 +80,107 @@ class ValidationContext extends ASTValidationContext
+     /** @var SplObjectStorage */
+     private $recursiveVariableUsages;
+ 
+-    public function __construct(Schema $schema, DocumentNode $ast, TypeInfo $typeInfo)
++    /** @var int */
++    private $maxErrors;
++
++    /**
++     * Without a maxErrors option the context does not limit errors, unlike
++     * DocumentValidator::validate(), which defaults it to DocumentValidator::DEFAULT_MAX_ERRORS.
++     *
++     * @param array{maxErrors?: int, maxFragmentWork?: int, maxFieldComparisonWork?: int, maxFieldConflicts?: int} $options
++     */
++    public function __construct(Schema $schema, DocumentNode $ast, TypeInfo $typeInfo, array $options = [])
+     {
+         parent::__construct($ast, $schema);
+-        $this->typeInfo                       = $typeInfo;
+-        $this->fragmentSpreads                = new SplObjectStorage();
+-        $this->recursivelyReferencedFragments = new SplObjectStorage();
+-        $this->variableUsages                 = new SplObjectStorage();
+-        $this->recursiveVariableUsages        = new SplObjectStorage();
++        $this->typeInfo                     = $typeInfo;
++        $this->maxErrors                    = $options['maxErrors'] ?? PHP_INT_MAX;
++        $this->remainingFragmentWork        = $options['maxFragmentWork'] ?? DocumentValidator::DEFAULT_MAX_FRAGMENT_WORK;
++        $this->remainingFieldComparisonWork = $options['maxFieldComparisonWork'] ?? DocumentValidator::DEFAULT_MAX_FIELD_COMPARISON_WORK;
++        $this->remainingFieldConflicts      = $options['maxFieldConflicts'] ?? DocumentValidator::DEFAULT_MAX_FIELD_CONFLICTS;
++        $this->fragmentSpreads              = new SplObjectStorage();
++        $this->variableUsages               = new SplObjectStorage();
++        $this->recursiveVariableUsages      = new SplObjectStorage();
++    }
++
++    /**
++     * Aborts validation once the fragment work of all rules exceeds the maxFragmentWork validation option.
++     *
++     * @throws ValidationAborted
++     */
++    public function spendFragmentWork(int $cost) : void
++    {
++        if (! $this->aborted && $cost <= $this->remainingFragmentWork) {
++            $this->remainingFragmentWork -= $cost;
++
++            return;
++        }
++
++        $this->abort(new Error('Fragment work limit reached. Validation aborted.'));
++    }
++
++    /**
++     * Aborts validation once comparing fields for OverlappingFieldsCanBeMerged exceeds the maxFieldComparisonWork validation option.
++     *
++     * @throws ValidationAborted
++     */
++    public function spendFieldComparisonWork(int $cost) : void
++    {
++        if (! $this->aborted && $cost <= $this->remainingFieldComparisonWork) {
++            $this->remainingFieldComparisonWork -= $cost;
++
++            return;
++        }
++
++        $this->abort(new Error('Field comparison work limit reached. Validation aborted.'));
++    }
++
++    /**
++     * Aborts validation once OverlappingFieldsCanBeMerged finds more conflicts than the maxFieldConflicts validation option.
++     *
++     * @param Node[] $nodes
++     *
++     * @throws ValidationAborted
++     */
++    public function countFieldConflict(array $nodes) : void
++    {
++        if (! $this->aborted && $this->remainingFieldConflicts > 0) {
++            --$this->remainingFieldConflicts;
++
++            return;
++        }
++
++        $this->abort(new Error('Field conflict limit reached. Validation aborted.', $nodes));
++    }
++
++    /**
++     * @throws ValidationAborted
++     */
++    public function reportError(Error $error)
++    {
++        if ($this->aborted) {
++            throw new ValidationAborted();
++        }
++
++        if (count($this->errors) >= $this->maxErrors) {
++            $this->abort(new Error('Too many validation errors, error limit reached. Validation aborted.'));
++        }
++
++        $this->errors[] = $error;
++    }
++
++    /**
++     * Adds the error that aborts validation, once, and aborts validation.
++     *
++     * @throws ValidationAborted
++     */
++    private function abort(Error $error) : void
++    {
++        if (! $this->aborted) {
++            $this->errors[] = $error;
++            $this->aborted  = true;
++        }
++
++        throw new ValidationAborted();
+     }
+ 
+     /**
+@@ -77,14 +191,21 @@ class ValidationContext extends ASTValidationContext
+         $usages = $this->recursiveVariableUsages[$operation] ?? null;
+ 
+         if ($usages === null) {
+-            $usages    = $this->getVariableUsages($operation);
+-            $fragments = $this->getRecursivelyReferencedFragments($operation);
+-
+-            $allUsages = [$usages];
+-            foreach ($fragments as $fragment) {
+-                $allUsages[] = $this->getVariableUsages($fragment);
++            $fragmentNamesKey = $this->fragmentNamesKey([$operation]);
++            if (! isset($this->recursiveFragmentVariableUsages[$fragmentNamesKey])) {
++                $allUsages = [];
++                foreach ($this->getRecursivelyReferencedFragments($operation) as $fragment) {
++                    $fragmentUsages = $this->getVariableUsages($fragment);
++                    $this->spendFragmentWork(count($fragmentUsages));
++                    $allUsages[] = $fragmentUsages;
++                }
++                $this->recursiveFragmentVariableUsages[$fragmentNamesKey] = array_merge([], ...$allUsages);
+             }
+-            $usages                                    = array_merge(...$allUsages);
++
++            $fragmentUsages = $this->recursiveFragmentVariableUsages[$fragmentNamesKey];
++            $this->spendFragmentWork(count($fragmentUsages));
++
++            $usages                                    = array_merge($this->getVariableUsages($operation), $fragmentUsages);
+             $this->recursiveVariableUsages[$operation] = $usages;
+         }
+ 
+@@ -131,41 +252,103 @@ class ValidationContext extends ASTValidationContext
+ 
+     /**
+      * @return FragmentDefinitionNode[]
++     *
++     * @throws ValidationAborted
+      */
+     public function getRecursivelyReferencedFragments(OperationDefinitionNode $operation)
+     {
+-        $fragments = $this->recursivelyReferencedFragments[$operation] ?? null;
++        return $this->getRecursivelyReferencedFragmentsForOperations([$operation]);
++    }
++
++    /**
++     * Fragments referenced, directly or transitively, by any of the given operations.
++     * The result is shared between operations that spread the same fragments.
++     *
++     * @param OperationDefinitionNode[] $operations
++     *
++     * @return FragmentDefinitionNode[]
++     *
++     * @throws ValidationAborted
++     */
++    public function getRecursivelyReferencedFragmentsForOperations(array $operations)
++    {
++        $fragmentNamesKey = $this->fragmentNamesKey($operations);
++        $fragments        = $this->recursivelyReferencedFragments[$fragmentNamesKey] ?? null;
+ 
+         if ($fragments === null) {
+-            $fragments      = [];
+-            $collectedNames = [];
+-            $nodesToVisit   = [$operation];
+-            while (count($nodesToVisit) > 0) {
+-                $node    = array_pop($nodesToVisit);
+-                $spreads = $this->getFragmentSpreads($node);
+-                foreach ($spreads as $spread) {
+-                    $fragName = $spread->name->value;
+-
+-                    if ($collectedNames[$fragName] ?? false) {
+-                        continue;
+-                    }
++            $fragments = $this->computeRecursivelyReferencedFragments($operations);
++            $this->recursivelyReferencedFragments[$fragmentNamesKey] = $fragments;
++        }
++        $this->spendFragmentWork(count($fragments));
+ 
+-                    $collectedNames[$fragName] = true;
+-                    $fragment                  = $this->getFragment($fragName);
+-                    if (! $fragment) {
+-                        continue;
+-                    }
++        return $fragments;
++    }
+ 
+-                    $fragments[]    = $fragment;
+-                    $nodesToVisit[] = $fragment;
++    /**
++     * @param OperationDefinitionNode[] $operations
++     *
++     * @return FragmentDefinitionNode[]
++     *
++     * @throws ValidationAborted
++     */
++    private function computeRecursivelyReferencedFragments(array $operations) : array
++    {
++        $collectedNames = $this->spreadFragmentNames($operations);
++        $this->spendFragmentWork(count($collectedNames));
++
++        $fragments    = [];
++        $namesToVisit = array_keys($collectedNames);
++        for ($i = 0; $i < count($namesToVisit); ++$i) {
++            $fragment = $this->getFragment((string) $namesToVisit[$i]);
++            if ($fragment === null) {
++                continue;
++            }
++
++            $fragments[] = $fragment;
++            $spreads     = $this->getFragmentSpreads($fragment);
++            $this->spendFragmentWork(count($spreads));
++            foreach ($spreads as $spread) {
++                $fragmentName = $spread->name->value;
++                if (isset($collectedNames[$fragmentName])) {
++                    continue;
+                 }
++
++                $collectedNames[$fragmentName] = true;
++                $namesToVisit[]                = $fragmentName;
+             }
+-            $this->recursivelyReferencedFragments[$operation] = $fragments;
+         }
+ 
+         return $fragments;
+     }
+ 
++    /**
++     * @param OperationDefinitionNode[] $operations
++     */
++    private function fragmentNamesKey(array $operations) : string
++    {
++        $fragmentNames = $this->spreadFragmentNames($operations);
++        ksort($fragmentNames);
++
++        return implode(',', array_keys($fragmentNames));
++    }
++
++    /**
++     * @param OperationDefinitionNode[] $operations
++     *
++     * @return array<string, true>
++     */
++    private function spreadFragmentNames(array $operations) : array
++    {
++        $fragmentNames = [];
++        foreach ($operations as $operation) {
++            foreach ($this->getFragmentSpreads($operation) as $spread) {
++                $fragmentNames[$spread->name->value] = true;
++            }
++        }
++
++        return $fragmentNames;
++    }
++
+     /**
+      * @param OperationDefinitionNode|FragmentDefinitionNode $node
+      *
