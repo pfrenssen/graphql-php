@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace GraphQL\Type\Definition;
 
+use GraphQL\Error\Error;
 use GraphQL\Language\AST\FieldNode;
 use GraphQL\Language\AST\FragmentDefinitionNode;
 use GraphQL\Language\AST\FragmentSpreadNode;
@@ -11,7 +12,7 @@ use GraphQL\Language\AST\InlineFragmentNode;
 use GraphQL\Language\AST\OperationDefinitionNode;
 use GraphQL\Language\AST\SelectionSetNode;
 use GraphQL\Type\Schema;
-use function array_merge_recursive;
+use function is_array;
 
 /**
  * Structure containing information useful for field resolution process.
@@ -20,6 +21,11 @@ use function array_merge_recursive;
  */
 class ResolveInfo
 {
+    /**
+     * The most fields, fragments and merged keys a look-ahead visits before it throws an Error.
+     */
+    public const MAX_LOOK_AHEAD_FIELDS = 100000;
+
     /**
      * The definition of the field being resolved.
      *
@@ -181,11 +187,15 @@ class ResolveInfo
      *
      * @return array<string, mixed>
      *
+     * @throws Error when the look-ahead visits more than self::MAX_LOOK_AHEAD_FIELDS fields, fragments and merged keys
+     *
      * @api
      */
     public function getFieldSelection($depth = 0)
     {
-        $fields = [];
+        $fields          = [];
+        $foldedFragments = [];
+        $counter         = new LookAheadCounter();
 
         /** @var FieldNode $fieldNode */
         foreach ($this->fieldNodes as $fieldNode) {
@@ -193,9 +203,10 @@ class ResolveInfo
                 continue;
             }
 
-            $fields = array_merge_recursive(
+            $this->mergeFieldSelections(
                 $fields,
-                $this->foldSelectionSet($fieldNode->selectionSet, $depth)
+                $this->foldSelectionSet($fieldNode->selectionSet, $depth, $foldedFragments, $counter),
+                $counter
             );
         }
 
@@ -204,6 +215,8 @@ class ResolveInfo
 
     /**
      * @param mixed[] $options
+     *
+     * @throws Error when the look-ahead visits more than self::MAX_LOOK_AHEAD_FIELDS fields, fragments and merged keys
      */
     public function lookAhead(array $options = []) : QueryPlan
     {
@@ -222,34 +235,76 @@ class ResolveInfo
     }
 
     /**
-     * @return bool[]
+     * Folds the selections of a fragment once per depth, however often it is spread.
+     *
+     * @param array<string, array<int, array<string, mixed>>> $foldedFragments
+     *
+     * @return array<string, mixed>
+     *
+     * @throws Error
      */
-    private function foldSelectionSet(SelectionSetNode $selectionSet, int $descend) : array
+    private function foldSelectionSet(SelectionSetNode $selectionSet, int $descend, array &$foldedFragments, LookAheadCounter $counter) : array
     {
         $fields = [];
         foreach ($selectionSet->selections as $selectionNode) {
+            $counter->countVisit();
             if ($selectionNode instanceof FieldNode) {
-                $fields[$selectionNode->name->value] = $descend > 0 && $selectionNode->selectionSet !== null
-                    ? $this->foldSelectionSet($selectionNode->selectionSet, $descend - 1)
-                    : true;
+                $this->mergeFieldSelections(
+                    $fields,
+                    [
+                        $selectionNode->name->value => $descend > 0 && $selectionNode->selectionSet !== null
+                            ? $this->foldSelectionSet($selectionNode->selectionSet, $descend - 1, $foldedFragments, $counter)
+                            : true,
+                    ],
+                    $counter
+                );
             } elseif ($selectionNode instanceof FragmentSpreadNode) {
                 $spreadName = $selectionNode->name->value;
-                if (isset($this->fragments[$spreadName])) {
-                    /** @var FragmentDefinitionNode $fragment */
-                    $fragment = $this->fragments[$spreadName];
-                    $fields   = array_merge_recursive(
-                        $this->foldSelectionSet($fragment->selectionSet, $descend),
-                        $fields
-                    );
+                if (! isset($this->fragments[$spreadName])) {
+                    continue;
                 }
+
+                $foldedFragment = $foldedFragments[$spreadName][$descend] ?? null;
+                if ($foldedFragment === null) {
+                    /** @var FragmentDefinitionNode $fragment */
+                    $fragment       = $this->fragments[$spreadName];
+                    $foldedFragment = $this->foldSelectionSet($fragment->selectionSet, $descend, $foldedFragments, $counter);
+
+                    $foldedFragments[$spreadName][$descend] = $foldedFragment;
+                } else {
+                    $counter->countSelection($foldedFragment);
+                }
+
+                $this->mergeFieldSelections($fields, $foldedFragment, $counter);
             } elseif ($selectionNode instanceof InlineFragmentNode) {
-                $fields = array_merge_recursive(
-                    $this->foldSelectionSet($selectionNode->selectionSet, $descend),
-                    $fields
+                $this->mergeFieldSelections(
+                    $fields,
+                    $this->foldSelectionSet($selectionNode->selectionSet, $descend, $foldedFragments, $counter),
+                    $counter
                 );
             }
         }
 
         return $fields;
+    }
+
+    /**
+     * Merges $additions into $selections, keeping a subtree over a leaf.
+     *
+     * @param array<string, mixed> $selections
+     * @param array<string, mixed> $additions
+     *
+     * @throws Error
+     */
+    private function mergeFieldSelections(array &$selections, array $additions, LookAheadCounter $counter) : void
+    {
+        foreach ($additions as $fieldName => $addition) {
+            $counter->countVisit();
+            if (is_array($addition) && is_array($selections[$fieldName] ?? null)) {
+                $this->mergeFieldSelections($selections[$fieldName], $addition, $counter);
+            } elseif (! is_array($selections[$fieldName] ?? null)) {
+                $selections[$fieldName] = $addition;
+            }
+        }
     }
 }
