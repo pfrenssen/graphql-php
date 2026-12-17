@@ -12,6 +12,7 @@ use GraphQL\Language\AST\FragmentDefinitionNode;
 use GraphQL\Language\AST\FragmentSpreadNode;
 use GraphQL\Language\AST\HasSelectionSet;
 use GraphQL\Language\AST\InlineFragmentNode;
+use GraphQL\Language\AST\Node;
 use GraphQL\Language\AST\NodeKind;
 use GraphQL\Language\AST\OperationDefinitionNode;
 use GraphQL\Language\AST\SelectionSetNode;
@@ -64,6 +65,12 @@ class ValidationContext extends ASTValidationContext
     /** @var int */
     private $remainingFragmentWork;
 
+    /** @var int */
+    private $remainingFieldComparisonWork;
+
+    /** @var int */
+    private $remainingFieldConflicts;
+
     /** @var bool */
     private $aborted = false;
 
@@ -80,17 +87,19 @@ class ValidationContext extends ASTValidationContext
      * Without a maxErrors option the context does not limit errors, unlike
      * DocumentValidator::validate(), which defaults it to DocumentValidator::DEFAULT_MAX_ERRORS.
      *
-     * @param array{maxErrors?: int, maxFragmentWork?: int} $options
+     * @param array{maxErrors?: int, maxFragmentWork?: int, maxFieldComparisonWork?: int, maxFieldConflicts?: int} $options
      */
     public function __construct(Schema $schema, DocumentNode $ast, TypeInfo $typeInfo, array $options = [])
     {
         parent::__construct($ast, $schema);
-        $this->typeInfo                = $typeInfo;
-        $this->maxErrors               = $options['maxErrors'] ?? PHP_INT_MAX;
-        $this->remainingFragmentWork   = $options['maxFragmentWork'] ?? DocumentValidator::DEFAULT_MAX_FRAGMENT_WORK;
-        $this->fragmentSpreads         = new SplObjectStorage();
-        $this->variableUsages          = new SplObjectStorage();
-        $this->recursiveVariableUsages = new SplObjectStorage();
+        $this->typeInfo                     = $typeInfo;
+        $this->maxErrors                    = $options['maxErrors'] ?? PHP_INT_MAX;
+        $this->remainingFragmentWork        = $options['maxFragmentWork'] ?? DocumentValidator::DEFAULT_MAX_FRAGMENT_WORK;
+        $this->remainingFieldComparisonWork = $options['maxFieldComparisonWork'] ?? DocumentValidator::DEFAULT_MAX_FIELD_COMPARISON_WORK;
+        $this->remainingFieldConflicts      = $options['maxFieldConflicts'] ?? DocumentValidator::DEFAULT_MAX_FIELD_CONFLICTS;
+        $this->fragmentSpreads              = new SplObjectStorage();
+        $this->variableUsages               = new SplObjectStorage();
+        $this->recursiveVariableUsages      = new SplObjectStorage();
     }
 
     /**
@@ -107,6 +116,40 @@ class ValidationContext extends ASTValidationContext
         }
 
         $this->abort(new Error('Fragment work limit reached. Validation aborted.'));
+    }
+
+    /**
+     * Aborts validation once comparing fields for OverlappingFieldsCanBeMerged exceeds the maxFieldComparisonWork validation option.
+     *
+     * @throws ValidationAborted
+     */
+    public function spendFieldComparisonWork(int $cost) : void
+    {
+        if (! $this->aborted && $cost <= $this->remainingFieldComparisonWork) {
+            $this->remainingFieldComparisonWork -= $cost;
+
+            return;
+        }
+
+        $this->abort(new Error('Field comparison work limit reached. Validation aborted.'));
+    }
+
+    /**
+     * Aborts validation once OverlappingFieldsCanBeMerged finds more conflicts than the maxFieldConflicts validation option.
+     *
+     * @param Node[] $nodes
+     *
+     * @throws ValidationAborted
+     */
+    public function countFieldConflict(array $nodes) : void
+    {
+        if (! $this->aborted && $this->remainingFieldConflicts > 0) {
+            --$this->remainingFieldConflicts;
+
+            return;
+        }
+
+        $this->abort(new Error('Field conflict limit reached. Validation aborted.', $nodes));
     }
 
     /**
