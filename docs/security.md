@@ -92,3 +92,16 @@ DocumentValidator::addRule(new DisableIntrospection());
 GraphQL::executeQuery(/*...*/);
 ```
 This will set the rule globally. Alternatively, you can provide validation rules [per execution](executing-queries.md#custom-validation-rules).
+
+# Validation Fragment Work Limit
+
+Documents that reuse fragments across many operations make validation walk the same fragments again and again.
+Validation counts this work and aborts once the work exceeds 50000, adding the error `Fragment work limit reached. Validation aborted.`.
+To raise the limit, validate the document yourself with the `maxFragmentWork` option:
+
+```php
+<?php
+use GraphQL\Validator\DocumentValidator;
+
+$errors = DocumentValidator::validate($schema, $documentNode, null, null, ['maxFragmentWork' => 200000]);
+```

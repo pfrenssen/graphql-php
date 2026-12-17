@@ -7,7 +7,7 @@ namespace GraphQL\Validator;
 use Exception;
 
 /**
- * Thrown by ValidationContext::reportError() once validation exceeds its error limit.
+ * Thrown by ValidationContext once validation exceeds its error or fragment work limit.
  */
 class ValidationAborted extends Exception
 {
