@@ -96,6 +96,7 @@ This will set the rule globally. Alternatively, you can provide validation rules
 # Validation Fragment Work Limit
 
 Documents that reuse fragments across many operations make validation walk the same fragments again and again.
+Checking for fragment cycles walks every fragment spread, and each cycle error carries the location of every spread of its cycle.
 Validation counts this work and aborts once the work exceeds 50000, adding the error `Fragment work limit reached. Validation aborted.`.
 To raise the limit, validate the document yourself with the `maxFragmentWork` option:
 
