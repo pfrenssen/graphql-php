@@ -14,6 +14,7 @@ use GraphQL\Utils\Utils;
 use GraphQL\Validator\ValidationContext;
 use function array_pop;
 use function array_slice;
+use function array_values;
 use function count;
 use function implode;
 use function sprintf;
@@ -46,56 +47,91 @@ class NoFragmentCycles extends ValidationRule
                 return Visitor::skipNode();
             },
             NodeKind::FRAGMENT_DEFINITION  => function (FragmentDefinitionNode $node) use ($context) : VisitorOperation {
-                $this->detectCycleRecursive($node, $context);
+                $this->detectCycles($node, $context);
 
                 return Visitor::skipNode();
             },
         ];
     }
 
-    private function detectCycleRecursive(FragmentDefinitionNode $fragment, ValidationContext $context)
+    private function detectCycles(FragmentDefinitionNode $fragment, ValidationContext $context) : void
     {
-        if (isset($this->visitedFrags[$fragment->name->value])) {
+        $spreadNodes = $this->enterFragment($fragment, $context);
+        if ($spreadNodes === null) {
             return;
         }
 
-        $fragmentName                      = $fragment->name->value;
+        $stack = [[$fragment->name->value, $spreadNodes, 0]];
+        while ($stack !== []) {
+            $top                                        = count($stack) - 1;
+            [$fragmentName, $spreadNodes, $spreadIndex] = $stack[$top];
+
+            if (! isset($spreadNodes[$spreadIndex])) {
+                array_pop($stack);
+                if ($stack !== []) {
+                    array_pop($this->spreadPath);
+                }
+
+                $this->spreadPathIndexByName[$fragmentName] = null;
+                continue;
+            }
+
+            $stack[$top] = [$fragmentName, $spreadNodes, $spreadIndex + 1];
+            $spreadNode  = $spreadNodes[$spreadIndex];
+            $spreadName  = $spreadNode->name->value;
+            $cycleIndex  = $this->spreadPathIndexByName[$spreadName] ?? null;
+
+            $this->spreadPath[] = $spreadNode;
+            if ($cycleIndex === null) {
+                $spreadFragment        = $context->getFragment($spreadName);
+                $spreadFragmentSpreads = $spreadFragment === null
+                    ? null
+                    : $this->enterFragment($spreadFragment, $context);
+                if ($spreadFragmentSpreads !== null) {
+                    $stack[] = [$spreadName, $spreadFragmentSpreads, 0];
+                    continue;
+                }
+            } else {
+                $this->reportCycle($spreadName, $cycleIndex, $context);
+            }
+
+            array_pop($this->spreadPath);
+        }
+    }
+
+    /**
+     * @return FragmentSpreadNode[]|null
+     */
+    private function enterFragment(FragmentDefinitionNode $fragment, ValidationContext $context) : ?array
+    {
+        $fragmentName = $fragment->name->value;
+        if (isset($this->visitedFrags[$fragmentName])) {
+            return null;
+        }
+
         $this->visitedFrags[$fragmentName] = true;
 
         $spreadNodes = $context->getFragmentSpreads($fragment);
-
         if (count($spreadNodes) === 0) {
-            return;
+            return null;
         }
 
         $this->spreadPathIndexByName[$fragmentName] = count($this->spreadPath);
 
-        for ($i = 0; $i < count($spreadNodes); $i++) {
-            $spreadNode = $spreadNodes[$i];
-            $spreadName = $spreadNode->name->value;
-            $cycleIndex = $this->spreadPathIndexByName[$spreadName] ?? null;
+        return array_values($spreadNodes);
+    }
 
-            $this->spreadPath[] = $spreadNode;
-            if ($cycleIndex === null) {
-                $spreadFragment = $context->getFragment($spreadName);
-                if ($spreadFragment) {
-                    $this->detectCycleRecursive($spreadFragment, $context);
-                }
-            } else {
-                $cyclePath     = array_slice($this->spreadPath, $cycleIndex);
-                $fragmentNames = Utils::map(array_slice($cyclePath, 0, -1), static function ($s) {
-                    return $s->name->value;
-                });
+    private function reportCycle(string $spreadName, int $cycleIndex, ValidationContext $context) : void
+    {
+        $cyclePath     = array_slice($this->spreadPath, $cycleIndex);
+        $fragmentNames = Utils::map(array_slice($cyclePath, 0, -1), static function ($s) {
+            return $s->name->value;
+        });
 
-                $context->reportError(new Error(
-                    self::cycleErrorMessage($spreadName, $fragmentNames),
-                    $cyclePath
-                ));
-            }
-            array_pop($this->spreadPath);
-        }
-
-        $this->spreadPathIndexByName[$fragmentName] = null;
+        $context->reportError(new Error(
+            self::cycleErrorMessage($spreadName, $fragmentNames),
+            $cyclePath
+        ));
     }
 
     /**

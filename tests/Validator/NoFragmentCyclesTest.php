@@ -7,6 +7,7 @@ namespace GraphQL\Tests\Validator;
 use GraphQL\Error\FormattedError;
 use GraphQL\Language\SourceLocation;
 use GraphQL\Validator\Rules\NoFragmentCycles;
+use function implode;
 
 class NoFragmentCyclesTest extends ValidatorTestCase
 {
@@ -341,6 +342,22 @@ class NoFragmentCyclesTest extends ValidatorTestCase
                     [new SourceLocation(3, 41), new SourceLocation(4, 41)]
                 ),
             ]
+        );
+    }
+
+    /**
+     * @see https://github.com/webonyx/graphql-php/security/advisories/GHSA-5g6h-mm4j-65qm
+     */
+    public function testAllowsDeepChainsOfFragmentSpreads() : void
+    {
+        $fragments = [];
+        for ($i = 0; $i < 30000; ++$i) {
+            $fragments[] = 'fragment P' . $i . ' on Dog { ...P' . ($i + 1) . ' }';
+        }
+
+        $this->expectPassesRule(
+            new NoFragmentCycles(),
+            implode(' ', $fragments) . ' fragment P30000 on Dog { name } { dog { ...P0 } }'
         );
     }
 }
